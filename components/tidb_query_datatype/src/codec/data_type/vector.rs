@@ -2,31 +2,32 @@
 
 use super::{scalar::ScalarValueRef, *};
 use crate::{
-    codec::{mysql::decimal::DECIMAL_STRUCT_SIZE, Result},
-    match_template_collator, match_template_evaltype, EvalType, FieldTypeAccessor,
+    EvalType, FieldTypeAccessor,
+    codec::{Result, mysql::decimal::DECIMAL_STRUCT_SIZE},
+    match_template_collator, match_template_evaltype,
 };
 
 /// A vector value container, a.k.a. column, for all concrete eval types.
 ///
-/// The inner concrete value is immutable. However it is allowed to push and remove values from
-/// this vector container.
+/// The inner concrete value is immutable. However it is allowed to push and
+/// remove values from this vector container.
 #[derive(Debug, PartialEq, Clone)]
 pub enum VectorValue {
     Int(ChunkedVecSized<Int>),
     Real(ChunkedVecSized<Real>),
     Decimal(ChunkedVecSized<Decimal>),
-    // TODO: We need to improve its performance, i.e. store strings in adjacent memory places
     Bytes(ChunkedVecBytes),
     DateTime(ChunkedVecSized<DateTime>),
     Duration(ChunkedVecSized<Duration>),
     Json(ChunkedVecJson),
     Enum(ChunkedVecEnum),
     Set(ChunkedVecSet),
+    VectorFloat32(ChunkedVecVectorFloat32),
 }
 
 impl VectorValue {
-    /// Creates an empty `VectorValue` according to `eval_tp` and reserves capacity according
-    /// to `capacity`.
+    /// Creates an empty `VectorValue` according to `eval_tp` and reserves
+    /// capacity according to `capacity`.
     #[inline]
     pub fn with_capacity(capacity: usize, eval_tp: EvalType) -> Self {
         match_template_evaltype! {
@@ -63,6 +64,7 @@ impl VectorValue {
                 }
             }
         }
+
         expand_convertion!(
             scalar,
             Int: ChunkedVecSized<Int>,
@@ -72,6 +74,7 @@ impl VectorValue {
             Duration: ChunkedVecSized<Duration>,
             Set: ChunkedVecSet,
             Json: ChunkedVecJson,
+            VectorFloat32: ChunkedVecVectorFloat32,
             Enum: ChunkedVecEnum,
             Bytes: ChunkedVecBytes
         )
@@ -116,9 +119,11 @@ impl VectorValue {
         self.len() == 0
     }
 
-    /// Shortens the column, keeping the first `len` datums and dropping the rest.
+    /// Shortens the column, keeping the first `len` datums and dropping the
+    /// rest.
     ///
-    /// If `len` is greater than the column's current length, this has no effect.
+    /// If `len` is greater than the column's current length, this has no
+    /// effect.
     #[inline]
     pub fn truncate(&mut self, len: usize) {
         match_template_evaltype! {
@@ -134,7 +139,8 @@ impl VectorValue {
         self.truncate(0);
     }
 
-    /// Returns the number of elements this column can hold without reallocating.
+    /// Returns the number of elements this column can hold without
+    /// reallocating.
     #[inline]
     pub fn capacity(&self) -> usize {
         match_template_evaltype! {
@@ -165,7 +171,8 @@ impl VectorValue {
 
     /// Evaluates values into MySQL logic values.
     ///
-    /// The caller must provide an output buffer which is large enough for holding values.
+    /// The caller must provide an output buffer which is large enough for
+    /// holding values.
     pub fn eval_as_mysql_bools(
         &self,
         ctx: &mut EvalContext,
@@ -257,6 +264,21 @@ impl VectorValue {
                 }
                 size
             }
+            VectorValue::VectorFloat32(vec) => {
+                let mut size = 0;
+                for idx in logical_rows {
+                    let el = vec.get_option_ref(*idx);
+                    match el {
+                        Some(v) => {
+                            size += 1 /* FLAG */ + v.encoded_len();
+                        }
+                        None => {
+                            size += 1;
+                        }
+                    }
+                }
+                size
+            }
             VectorValue::Enum(_) => logical_rows.len() * 9,
             // TODO: implement here after we implement set encoding
             VectorValue::Set(_) => unimplemented!(),
@@ -293,6 +315,21 @@ impl VectorValue {
                     match el {
                         Some(v) => {
                             size += 8 /* Offset */ + v.binary_len();
+                        }
+                        None => {
+                            size += 8 /* Offset */;
+                        }
+                    }
+                }
+                size
+            }
+            VectorValue::VectorFloat32(vec) => {
+                let mut size = logical_rows.len() + 10;
+                for idx in logical_rows {
+                    let el = vec.get_option_ref(*idx);
+                    match el {
+                        Some(v) => {
+                            size += 8 /* Offset */ + v.encoded_len();
                         }
                         None => {
                             size += 8 /* Offset */;
@@ -362,7 +399,7 @@ impl VectorValue {
                         output.write_evaluable_datum_null()?;
                     }
                     Some(val) => {
-                        output.write_evaluable_datum_decimal(*val)?;
+                        output.write_evaluable_datum_decimal(val)?;
                     }
                 }
                 Ok(())
@@ -411,6 +448,17 @@ impl VectorValue {
                 }
                 Ok(())
             }
+            VectorValue::VectorFloat32(ref vec) => {
+                match &vec.get_option_ref(row_index) {
+                    None => {
+                        output.write_evaluable_datum_null()?;
+                    }
+                    Some(ref val) => {
+                        output.write_evaluable_datum_vector_float32(*val)?;
+                    }
+                }
+                Ok(())
+            }
             VectorValue::Enum(ref vec) => {
                 match &vec.get_option_ref(row_index) {
                     None => {
@@ -435,8 +483,8 @@ impl VectorValue {
         output: &mut Vec<u8>,
     ) -> Result<()> {
         use crate::{
-            codec::{collation::Collator, datum_codec::EvaluableDatumEncoder},
             Collation,
+            codec::{collation::Collator, datum_codec::EvaluableDatumEncoder},
         };
 
         match self {
@@ -464,7 +512,8 @@ impl VectorValue {
 macro_rules! impl_as_slice {
     ($ty:tt, $name:ident) => {
         impl VectorValue {
-            /// Extracts a slice of values in specified concrete type from current column.
+            /// Extracts a slice of values in specified concrete type from current
+            /// column.
             ///
             /// # Panics
             ///
@@ -491,11 +540,13 @@ impl_as_slice! { Bytes, to_bytes_vec }
 impl_as_slice! { DateTime, to_date_time_vec }
 impl_as_slice! { Duration, to_duration_vec }
 impl_as_slice! { Json, to_json_vec }
+impl_as_slice! { VectorFloat32, to_vector_float32_vec }
 impl_as_slice! { Enum, to_enum_vec }
 impl_as_slice! { Set, to_set_vec }
 
-/// Additional `VectorValue` methods available via generics. These methods support different
-/// concrete types but have same names and should be specified via the generic parameter type.
+/// Additional `VectorValue` methods available via generics. These methods
+/// support different concrete types but have same names and should be specified
+/// via the generic parameter type.
 pub trait VectorValueExt<T: EvaluableRet> {
     /// The generic version for `VectorValue::push_xxx()`.
     fn push(&mut self, v: Option<T>);
@@ -542,6 +593,7 @@ impl_ext! { Bytes, push_bytes }
 impl_ext! { DateTime, push_date_time }
 impl_ext! { Duration, push_duration }
 impl_ext! { Json, push_json }
+impl_ext! { VectorFloat32, push_vector_float32 }
 impl_ext! { Enum, push_enum }
 impl_ext! { Set, push_set }
 
@@ -563,6 +615,7 @@ impl_from! { Bytes, ChunkedVecBytes }
 impl_from! { DateTime, ChunkedVecSized<DateTime> }
 impl_from! { Duration, ChunkedVecSized<Duration> }
 impl_from! { Json, ChunkedVecJson }
+impl_from! { VectorFloat32, ChunkedVecVectorFloat32 }
 impl_from! { Enum, ChunkedVecEnum }
 impl_from! { Set, ChunkedVecSet }
 

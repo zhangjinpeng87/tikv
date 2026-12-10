@@ -1,12 +1,15 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! This module provides unified APIs for accessing thread/process related information.
-//! Only Linux platform is implemented correctly, for other platform, it only guarantees
-//! successful compilation.
+//! This module provides unified APIs for accessing thread/process related
+//! information. Only Linux platform is implemented correctly, for other
+//! platform, it only guarantees successful compilation.
 
 use std::{io, io::Result, sync::Mutex, thread};
 
 use collections::HashMap;
+use tikv_alloc::{
+    add_thread_memory_accessor, remove_thread_memory_accessor, thread_allocate_exclusive_arena,
+};
 
 /// A cross-platform CPU statistics data structure.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
@@ -82,7 +85,8 @@ mod imp {
     }
 
     /// Gets thread ids of the given process id.
-    /// WARN: Don't call this function frequently. Otherwise there will be a lot of memory fragments.
+    /// WARN: Don't call this function frequently. Otherwise there will be a lot
+    /// of memory fragments.
     pub fn thread_ids<C: FromIterator<Pid>>(pid: Pid) -> io::Result<C> {
         let dir = fs::read_dir(format!("/proc/{}/task", pid))?;
         Ok(dir
@@ -120,7 +124,7 @@ mod imp {
         // Unsafe due to FFI.
         unsafe {
             let tid = libc::syscall(libc::SYS_gettid);
-            if libc::setpriority(libc::PRIO_PROCESS as u32, tid as u32, pri) != 0 {
+            if libc::setpriority(libc::PRIO_PROCESS, tid as u32, pri) != 0 {
                 let e = Error::last_os_error();
                 return Err(e);
             }
@@ -133,13 +137,13 @@ mod imp {
         unsafe {
             let tid = libc::syscall(libc::SYS_gettid);
             clear_errno();
-            let ret = libc::getpriority(libc::PRIO_PROCESS as u32, tid as u32);
+            let ret = libc::getpriority(libc::PRIO_PROCESS, tid as u32);
             if ret == -1 {
                 let e = Error::last_os_error();
-                if let Some(errno) = e.raw_os_error() {
-                    if errno != 0 {
-                        return Err(e);
-                    }
+                if let Some(errno) = e.raw_os_error()
+                    && errno != 0
+                {
+                    return Err(e);
                 }
             }
             Ok(ret)
@@ -148,7 +152,7 @@ mod imp {
 
     // Sadly the std lib does not have any support for setting `errno`, so we
     // have to implement this ourselves.
-    extern "C" {
+    unsafe extern "C" {
         #[link_name = "__errno_location"]
         fn errno_location() -> *mut c_int;
     }
@@ -188,6 +192,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 #[allow(bad_style)]
+#[allow(deprecated)]
 mod imp {
     use std::{io, iter::FromIterator, mem::size_of, ptr::null_mut, slice};
 
@@ -199,7 +204,7 @@ mod imp {
     type thread_act_t = mach_port_t;
     type thread_act_array_t = *mut thread_act_t;
 
-    extern "C" {
+    unsafe extern "C" {
         fn task_threads(
             target_task: task_inspect_t,
             act_list: *mut thread_act_array_t,
@@ -216,8 +221,8 @@ mod imp {
         pub command: String,
     }
 
-    /// Unlike Linux, the unit of `stime` and `utime` is microseconds instead of ticks.
-    /// See [`full_thread_stat()`]
+    /// Unlike Linux, the unit of `stime` and `utime` is microseconds instead of
+    /// ticks. See [`full_thread_stat()`]
     #[inline]
     pub fn ticks_per_second() -> i64 {
         MICRO_SEC_PER_SEC
@@ -372,17 +377,32 @@ pub trait StdThreadBuildWrapper {
 }
 
 pub trait ThreadBuildWrapper {
-    fn after_start_wrapper<F>(&mut self, f: F) -> &mut Self
+    /// Register all system hooks along with a custom hook pair.
+    fn with_sys_and_custom_hooks<F1, F2>(&mut self, after_start: F1, before_end: F2) -> &mut Self
     where
-        F: Fn() + Send + Sync + 'static;
+        F1: Fn() + Send + Sync + 'static,
+        F2: Fn() + Send + Sync + 'static;
 
-    fn before_stop_wrapper<F>(&mut self, f: F) -> &mut Self
-    where
-        F: Fn() + Send + Sync + 'static;
+    /// Register some generic hooks like memory tracing or thread lifetime
+    /// tracing.
+    fn with_sys_hooks(&mut self) -> &mut Self {
+        self.with_sys_and_custom_hooks(|| {}, || {})
+    }
 }
 
 lazy_static::lazy_static! {
     pub static ref THREAD_NAME_HASHMAP: Mutex<HashMap<Pid, String>> = Mutex::new(HashMap::default());
+    pub static ref THREAD_START_HOOKS: Mutex<Vec<Box<dyn Fn() + Sync + Send>>> = Mutex::new(Vec::new());
+}
+
+pub fn hook_thread_start(f: Box<dyn Fn() + Sync + Send>) {
+    THREAD_START_HOOKS.lock().unwrap().push(f);
+}
+
+pub(crate) fn call_thread_start_hooks() {
+    for f in THREAD_START_HOOKS.lock().unwrap().iter() {
+        f();
+    }
 }
 
 pub(crate) fn add_thread_name_to_map() {
@@ -410,58 +430,66 @@ impl StdThreadBuildWrapper for std::thread::Builder {
     {
         #[allow(clippy::disallowed_methods)]
         self.spawn(|| {
+            call_thread_start_hooks();
+            // SAFETY: we will call `remove_thread_memory_accessor` at defer.
+            unsafe { add_thread_memory_accessor() };
+            thread_allocate_exclusive_arena().unwrap();
             add_thread_name_to_map();
-            let res = f();
-            remove_thread_name_from_map();
-            res
+            defer! {{
+                remove_thread_name_from_map();
+                remove_thread_memory_accessor();
+            }};
+            f()
         })
     }
 }
 
 impl ThreadBuildWrapper for tokio::runtime::Builder {
-    fn after_start_wrapper<F>(&mut self, f: F) -> &mut Self
+    fn with_sys_and_custom_hooks<F1, F2>(&mut self, start: F1, end: F2) -> &mut Self
     where
-        F: Fn() + Send + Sync + 'static,
+        F1: Fn() + Send + Sync + 'static,
+        F2: Fn() + Send + Sync + 'static,
     {
         #[allow(clippy::disallowed_methods)]
         self.on_thread_start(move || {
+            call_thread_start_hooks();
+            // SAFETY: we will call `remove_thread_memory_accessor` at
+            // `before-stop_wrapper`.
+            // FIXME: What if the user only calls `after_start_wrapper`?
+            unsafe { add_thread_memory_accessor() };
+            thread_allocate_exclusive_arena().unwrap();
             add_thread_name_to_map();
-            f();
+            start();
         })
-    }
-
-    fn before_stop_wrapper<F>(&mut self, f: F) -> &mut Self
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        #[allow(clippy::disallowed_methods)]
-        self.on_thread_stop(move || {
-            f();
+        .on_thread_stop(move || {
+            end();
             remove_thread_name_from_map();
+            remove_thread_memory_accessor();
         })
     }
 }
 
 impl ThreadBuildWrapper for futures::executor::ThreadPoolBuilder {
-    fn after_start_wrapper<F>(&mut self, f: F) -> &mut Self
+    fn with_sys_and_custom_hooks<F1, F2>(&mut self, start: F1, end: F2) -> &mut Self
     where
-        F: Fn() + Send + Sync + 'static,
+        F1: Fn() + Send + Sync + 'static,
+        F2: Fn() + Send + Sync + 'static,
     {
         #[allow(clippy::disallowed_methods)]
         self.after_start(move |_| {
+            call_thread_start_hooks();
+            // SAFETY: we will call `remove_thread_memory_accessor` at
+            // `before-stop_wrapper`.
+            // FIXME: What if the user only calls `after_start_wrapper`?
+            unsafe { add_thread_memory_accessor() };
+            thread_allocate_exclusive_arena().unwrap();
             add_thread_name_to_map();
-            f();
+            start();
         })
-    }
-
-    fn before_stop_wrapper<F>(&mut self, f: F) -> &mut Self
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        #[allow(clippy::disallowed_methods)]
-        self.before_stop(move |_| {
-            f();
+        .before_stop(move |_| {
+            end();
             remove_thread_name_from_map();
+            remove_thread_memory_accessor();
         })
     }
 }
@@ -584,8 +612,7 @@ mod tests {
         block_on(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name(thread_name)
-                .after_start_wrapper(|| {})
-                .before_stop_wrapper(|| {})
+                .with_sys_hooks()
                 .build()
                 .unwrap()
                 .spawn(async move { get_name_fn() }),

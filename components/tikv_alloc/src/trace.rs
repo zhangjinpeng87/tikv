@@ -1,28 +1,30 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! This module provides some utilities to define the tree hierarchy to trace memory.
+//! This module provides some utilities to define the tree hierarchy to trace
+//! memory.
 //!
-//! A memory trace is a tree that records how much memory its children and itself
-//! uses, It doesn't need to match any function stacktrace, instead it should
-//! have logically meaningful layout.
+//! A memory trace is a tree that records how much memory its children and
+//! itself uses, It doesn't need to match any function stacktrace, instead it
+//! should have logically meaningful layout.
 //!
-//! For example, memory usage should be divided into several components under the
-//! root scope: TiDB EndPoint, Transaction, Raft, gRPC etc. TiDB EndPoint can divide
-//! its children by queries, while Raft can divide memory by store and apply. Name
-//! are defined as number for better performance. In practice, it can be mapped to
-//! enumerates instead.
+//! For example, memory usage should be divided into several components under
+//! the root scope: TiDB EndPoint, Transaction, Raft, gRPC etc. TiDB EndPoint
+//! can divide its children by queries, while Raft can divide memory by store
+//! and apply. Name are defined as number for better performance. In practice,
+//! it can be mapped to enumerates instead.
 //!
-//! To define a memory trace tree, we can use the `mem_trace` macro. The `mem_trace`
-//! macro constructs every node as a `MemoryTrace` which implements `MemoryTrace` trait.
-//! We can also define a specified tree node by implementing `MemoryTrace` trait.
+//! To define a memory trace tree, we can use the `mem_trace` macro. The
+//! `mem_trace` macro constructs every node as a `MemoryTrace` which implements
+//! `MemoryTrace` trait. We can also define a specified tree node by
+//! implementing `MemoryTrace` trait.
 
 use std::{
     fmt::{self, Debug, Display, Formatter},
     num::NonZeroU64,
     ops::{Add, Deref, DerefMut},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -235,6 +237,7 @@ macro_rules! mem_trace {
     }
 }
 
+#[derive(Default)]
 pub struct MemoryTraceGuard<T: Default> {
     item: T,
     size: usize,
@@ -259,6 +262,24 @@ impl<T: Default> MemoryTraceGuard<T> {
             node.trace(TraceEvent::Sub(self.size));
         }
         std::mem::take(&mut self.item)
+    }
+
+    /// Returns the node this guard traces memory against, if any.
+    pub fn trace_node(&self) -> Option<Arc<MemoryTrace>> {
+        self.node.clone()
+    }
+
+    /// Adjusts the traced size to `size`, e.g. after replacing the item with
+    /// one of a different size. Does nothing if the guard traces no memory.
+    pub fn retrace(&mut self, size: usize) {
+        if let Some(node) = &self.node {
+            if size > self.size {
+                node.trace(TraceEvent::Add(size - self.size));
+            } else if size < self.size {
+                node.trace(TraceEvent::Sub(self.size - size));
+            }
+            self.size = size;
+        }
     }
 }
 
@@ -367,5 +388,27 @@ mod tests {
             TraceEvent::Reset(3) + TraceEvent::Sub(1),
             TraceEvent::Reset(2)
         );
+    }
+
+    #[test]
+    fn test_trace_guard_retrace() {
+        let trace = mem_trace!(root);
+        let mut guard = trace.trace_guard(vec![0u8; 4], 4);
+        assert_eq!(trace.sum(), 4);
+        guard.retrace(10);
+        assert_eq!(trace.sum(), 10);
+        guard.retrace(2);
+        assert_eq!(trace.sum(), 2);
+        drop(guard);
+        assert_eq!(trace.sum(), 0);
+
+        // A guard without a trace node ignores retrace.
+        let mut guard = crate::trace::MemoryTraceGuard::from(vec![0u8; 4]);
+        assert!(guard.node.is_none());
+        assert_eq!(guard.size, 0);
+        guard.retrace(10);
+        assert!(guard.node.is_none());
+        assert_eq!(guard.size, 0);
+        drop(guard);
     }
 }

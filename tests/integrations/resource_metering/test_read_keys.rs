@@ -3,24 +3,24 @@
 use std::{sync::Arc, time::Duration};
 
 use concurrency_manager::ConcurrencyManager;
-use crossbeam::channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam::channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use grpcio::{ChannelBuilder, Environment};
 use kvproto::{coprocessor, kvrpcpb::*, resource_usage_agent::ResourceUsageRecord, tikvpb::*};
 use protobuf::Message;
 use resource_metering::ResourceTagFactory;
-use test_coprocessor::{DAGSelect, ProductTable, Store};
+use test_coprocessor::{DagSelect, ProductTable, Store};
 use test_raftstore::*;
 use test_util::alloc_port;
 use tidb_query_datatype::codec::Datum;
 use tikv::{
     config::CoprReadPoolConfig,
-    coprocessor::{readpool_impl, Endpoint},
+    coprocessor::{Endpoint, readpool_impl},
     read_pool::ReadPool,
     storage::{Engine, RocksEngine},
 };
 use tikv_util::{
-    config::ReadableDuration, quota_limiter::QuotaLimiter, thread_group::GroupProperties,
-    HandyRwLock,
+    HandyRwLock, config::ReadableDuration, quota_limiter::QuotaLimiter,
+    thread_group::GroupProperties,
 };
 use tipb::SelectResponse;
 
@@ -50,31 +50,7 @@ pub fn test_read_keys() {
         let (k, v) = (n.clone(), n);
 
         // Prewrite.
-        ts += 1;
-        let prewrite_start_version = ts;
-        let mut mutation = Mutation::default();
-        mutation.set_op(Op::Put);
-        mutation.set_key(k.clone());
-        mutation.set_value(v.clone());
-        must_kv_prewrite(
-            &client,
-            ctx.clone(),
-            vec![mutation],
-            k.clone(),
-            prewrite_start_version,
-        );
-
-        // Commit.
-        ts += 1;
-        let commit_version = ts;
-        must_kv_commit(
-            &client,
-            ctx.clone(),
-            vec![k.clone()],
-            prewrite_start_version,
-            commit_version,
-            commit_version,
-        );
+        write_and_read_key(&client, &ctx, &mut ts, k.clone(), v.clone());
     }
 
     // PointGet
@@ -181,7 +157,11 @@ fn test_read_keys_coprocessor() {
     cfg.report_receiver_interval = ReadableDuration::millis(400);
 
     let (_, collector_reg_handle, resource_tag_factory, recorder_worker) =
-        resource_metering::init_recorder(cfg.precision.as_millis());
+        resource_metering::init_recorder(
+            cfg.precision.as_millis(),
+            cfg.enable_network_io_collection,
+            cfg.enable_detailed_io_collection,
+        );
     let (_, data_sink_reg_handle, reporter_worker) =
         resource_metering::init_reporter(cfg, collector_reg_handle);
 
@@ -202,7 +182,7 @@ fn test_read_keys_coprocessor() {
         .unwrap();
 
     // Do DAG select to register runtime thread.
-    let mut req = DAGSelect::from(&product).build();
+    let mut req = DagSelect::from(&product).build();
     let mut ctx = Context::default();
     ctx.set_resource_group_tag("TEST-TAG".into());
     req.set_context(ctx);
@@ -246,13 +226,14 @@ fn init_coprocessor_with_data(
         &CoprReadPoolConfig::default_for_test(),
         store.get_engine(),
     ));
-    let cm = ConcurrencyManager::new(1.into());
+    let cm = ConcurrencyManager::new_for_test(1.into());
     Endpoint::new(
         &tikv::server::Config::default(),
         pool.handle(),
         cm,
         tag_factory,
         Arc::new(QuotaLimiter::default()),
+        None,
     )
 }
 

@@ -52,8 +52,17 @@
 # foreground-write-bandwidth = "0B"
 ## Read bandwidth limitation for this TiKV instance, default value is 0 which means unlimited.
 # foreground-read-bandwidth = "0B"
-## Limitation of max delay duration for each request, default value is 0 which means unlimited.
+## CPU quota for these background requests can use, default value is 0, it means unlimited.
+## The unit is millicpu but for now this config is approximate and soft limit.
+# background-cpu-time = 0
+## Write bandwidth limitation for backgroud request for this TiKV instance, default value is 0 which means unlimited.
+# background-write-bandwidth = "0B"
+## Read bandwidth limitation for background request for this TiKV instance, default value is 0 which means unlimited.
+# background-read-bandwidth = "0B"
+## Limitation of max delay duration, default value is 0 which means unlimited.
 # max-delay-duration = "500ms"
+## Whether to enable quota auto tune
+# enable-auto-tune = false
 
 [log]
 ## Log levels: debug, info, warn, error, fatal.
@@ -73,6 +82,22 @@
 # max-days = 0
 ## maximum number of old log files to retain
 # max-backups = 0
+
+[memory]
+## Whether enables the heap profiling which may have a bit performance overhead about 2% for the
+## default sample rate.
+# enable-heap-profiling = true
+
+## Average interval between allocation samples, as measured in bytes of allocation activity.
+## Increasing the sampling interval decreases profile fidelity, but also decreases the
+## computational overhead.
+## The default sample interval is 512 KB. It only accepts power of two, otherwise it will be
+## rounded up to the next power of two.
+# profiling-sample-per-bytes = "512KB"
+
+## Whether allocates the exclusive arena for threads.
+## When disabled, the metric of memory usage for each thread would be unavailable.
+# enable-thread-exclusive-arena = true
 
 ## Configurations for the single thread pool serving read requests.
 [readpool.unified]
@@ -136,6 +161,102 @@
 # max-tasks-per-worker-normal = 2000
 # max-tasks-per-worker-low = 2000
 
+[resource-control]
+## Whether to enable resource control.
+## When set to true, TiKV will use the priority queue to schedule the queued read/write requests from
+## foreground users. The scheduling priority of a request is inversely related to the amount of resources
+## already consumed by the resource group that receives this request, and positively related to the quota
+## of the corresponding resource group.
+# enabled = true
+
+## Configures the control strategy of low-priority tasks.
+## Value options:
+## - "aggressive". Prioritize the performance of high-priority tasks, low-priority tasks will run slower.
+## - "moderate". Balance the latency of high-prioirty tasks and throughput of low-priority tasks.
+## - "conservative". Prioritize of overall throughput, the latency of high-priority tasks may be significantly
+##                   impacted when the overall load is high.
+# priority-ctl-strategy = "moderate"
+
+## How resource control decides which resource groups caused a foreground CPU
+## overload, and so which ones it throttles and deprioritizes.
+## Value options:
+## - "baseline". Blame the groups furthest above their own quiet-window baseline,
+##               so a group that is simply large is not blamed for an overload
+##               that another group caused. A group whose quiet window has not
+##               elapsed yet has no baseline and is never blamed, so an overload
+##               driven by a group with no history goes unattributed.
+## - "baseline-fallback-current-usage". As "baseline", except a group with no
+##               baseline is judged against zero, so all of its usage counts as
+##               excess and it is ranked on current usage, exactly as under
+##               "current-usage". Only groups that have a baseline are judged
+##               against it. Keeps a group that is ramping up with no history
+##               from hiding as the culprit. Groups are ranked together, so a
+##               group with no baseline competes with its whole usage against
+##               the other groups' rise above their baselines: a newly created
+##               group outranks an established group whose rise is smaller than
+##               the new group's usage. Each group needs its own quiet window,
+##               so a group created on an already busy node stays in this state.
+## - "current-usage". Blame the largest consumers right now, ignoring history.
+##               Baselines are still recorded, so switching away takes effect
+##               immediately.
+##
+## A baseline is taken only after the node's foreground CPU has stayed below
+## 85% of fg-cpu-throttle-threshold (59.5% at the default of 70) for a full
+## historical-usage-window-mins (15 minutes by default). CPU is checked every
+## 10s, and one check above that line restarts the wait. On a busy node that
+## never drops that low, no group ever gets a baseline, not only right after a
+## restart, and the default then behaves exactly like "current-usage".
+# noisy-detection = "baseline-fallback-current-usage"
+
+## RU charged to a resource group for every request that arrives, in addition to
+## the CPU that request's execution consumes, in microseconds.
+## Charged at the gRPC handler entry, before admission control, so a request that
+## is rejected pays it too: a rejection consumes no read pool CPU, so without this
+## a throttled group's measured usage falls as it is rejected, which relaxes the
+## throttle while the group keeps loading the node.
+## Set to 0 to disable.
+# request-base-cost-micros = 40
+
+## Network egress rate (response bytes sent out) for background reads on this node, shared by all
+## background requests. Use it to stop a large background scan, such as the scan phase of a
+## distributed ADD INDEX, from taking the outbound network allowance of the node from foreground
+## reads.
+##
+## It applies only to requests that resource control treats as background: the request's task
+## type must be listed in the background settings of its resource group, or of the `default`
+## group when that group has none, for example
+## `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='ddl')`. With no background task types
+## configured, the limit has no effect. TiKV warns only when no group has any background task
+## type. A group that lacks the task type of its requests is not warned about, and
+## `tikv_resource_control_background_resource_consumption{type="egress"}` staying at zero during
+## a background job is the sign of it.
+##
+## It is a soft, admission-side limit: a background read is charged once its response is built,
+## and later background reads wait for the debt before they are admitted. Over time background
+## egress stays at the rate, but in the short term it can exceed it by about one second's worth
+## of the rate plus the responses of the background reads in flight at the same time.
+##
+## It charges unary coprocessor and transactional KV read responses. Streaming coprocessor and raw
+## KV read responses are not charged, though these reads still wait at admission for the debt of
+## other background reads. Point gets that TiKV merges from a `BatchCommands` stream are
+## classified by the first get of the merged batch, so a background get merged behind a
+## foreground one is not charged, and a foreground get merged behind a background one is. It is
+## enforced only for reads served by the unified read pool (`readpool.storage.use-unified-pool`
+## and `readpool.coprocessor.use-unified-pool`). Set to 0 to disable egress throttling.
+# bg-egress-limit = "0B"
+
+## Period of the resource-control loop while the node is quiet: noisy-group detection, quota
+## throttling and the unified read pool's thread ladder all run on it. A group is named only after
+## two ticks of sustained overshoot, so this is how long an idle node takes to notice load.
+## Range 1s to 60s. Not hot-reloadable; changing it requires a restart.
+# normal-control-interval = "10s"
+
+## Period of the same loop while foreground CPU is above `fg-cpu-throttle-threshold`. Everything
+## counted in ticks, such as the throttle's recovery step and the candidacy counter, moves
+## proportionally faster under load. Range 1s to 60s, and it must not exceed
+## `normal-control-interval`. Not hot-reloadable; changing it requires a restart.
+# overloaded-control-interval = "5s"
+
 [server]
 ## Listening address.
 # addr = "127.0.0.1:20160"
@@ -145,7 +266,7 @@
 # advertise-addr = ""
 
 ## Status address.
-## This is used for reporting the status of TiKV directly through 
+## This is used for reporting the status of TiKV directly through
 ## the HTTP address. Notice that there is a risk of leaking status
 ## information if this port is exposed to the public.
 ## Empty string means disabling it.
@@ -196,9 +317,19 @@
 ## Max time to handle Coprocessor requests before timeout.
 # end-point-request-max-handle-duration = "60s"
 
-## Max bytes that snapshot can be written to disk in one second.
-## It should be set based on your disk performance.
-# snap-max-write-bytes-per-sec = "100MB"
+## Memory usage limit for TiKV handling coprocessor requests.
+## By default, it will be set to 12.5% of the available memory of TiKV.
+# end-point-memory-quota = "0B"
+
+## Maximum number of concurrently running background-limited Analyze tasks.
+## Leave unset (or set to 0) to share the ordinary coprocessor semaphore.
+# end-point-max-bg-concurrency = 0
+
+## Max bytes that snapshot can interact with disk in one second. It should be
+## set based on your disk performance. Only write flow is considered, if
+## partitioned-raft-kv is used, read flow is also considered and it will be estimated
+## as read_size * 0.5 to get around errors from page cache.
+# snap-io-max-bytes-per-sec = "100MB"
 
 ## Whether to enable request batch.
 # enable-request-batch = true
@@ -218,6 +349,14 @@
 [storage]
 ## The path to RocksDB directory.
 # data-dir = "./"
+
+## Specifies the engine type. This configuration can only be specified when creating a new cluster
+## and cannot be modifies once being specified.
+##
+## Available types are:
+## "raft-kv": The default engine type in versions earlier than TiDB v6.6.0.
+## "partitioned-raft-kv": The new storage engine type introduced in TiDB v6.6.0.
+# engine = "raft-kv"
 
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
@@ -244,6 +383,12 @@
 ## Set it to 0 will cause no space is reserved at all. It's generally used for tests.
 # reserve-space = "5GB"
 
+## Reserve some space for raft disk if raft disk is separated deployed with kv disk.
+## `max(reserve-raft-space, raft disk capacity * 5%)` will be reserved exactly.
+##
+## Set it to 0 will cause no space is reserved at all. It's generally used for tests.
+# reserve-raft-space = "1GB"
+
 ## The maximum recovery time after rocksdb detects restorable background errors. When the data belonging
 ## to the data range is damaged, it will be reported to PD through heartbeat, and PD will add `remove-peer`
 ## operator to remove this damaged peer. When the damaged peer still exists in the current store, the
@@ -256,31 +401,20 @@
 ## Set to 0 to disable this feature if you want to panic immediately when encountering such an error.
 # background-error-recovery-window = "1h"
 
-[storage.block-cache]
-## Whether to create a shared block cache for all RocksDB column families.
-##
 ## Block cache is used by RocksDB to cache uncompressed blocks. Big block cache can speed up read.
 ## It is recommended to turn on shared block cache. Since only the total cache size need to be
 ## set, it is easier to config. In most cases it should be able to auto-balance cache usage
 ## between column families with standard LRU algorithm.
-##
-## The rest of config in the storage.block-cache session is effective only when shared block cache
-## is on.
-# shared = true
+[storage.block-cache]
 
 ## Size of the shared block cache. Normally it should be tuned to 30%-50% of system's total memory.
-## When the config is not set, it is decided by the sum of the following fields or their default
-## value:
-##   * rocksdb.defaultcf.block-cache-size or 25% of system's total memory
-##   * rocksdb.writecf.block-cache-size   or 15% of system's total memory
-##   * rocksdb.lockcf.block-cache-size    or  2% of system's total memory
-##   * raftdb.defaultcf.block-cache-size  or  2% of system's total memory
 ##
 ## To deploy multiple TiKV nodes on a single physical machine, configure this parameter explicitly.
 ## Otherwise, the OOM problem might occur in TiKV.
 ##
-## If it's not set, 45% of available system memory will be used.
-# capacity = "1GB"
+## When storage.engine is "raft-kv", default value is 45% of available system memory.
+## When storage.engine is "partitioned-raft-kv", default value is 30% of available system memory.
+# capacity = "0B"
 
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming
@@ -288,7 +422,7 @@
 ##   * throttle at scheduler, so raftstore and apply won't be blocked anymore
 ##   * better control on the throttle rate to avoid QPS drop under heavy write
 ##
-## Support change dynamically. 
+## Support change dynamically.
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
@@ -298,12 +432,12 @@
 ## When the number of SST files of level-0 of kvdb reaches the threshold, the flow controller begins to work
 # l0-files-threshold = 20
 
-## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to 
-## reject some write requests with `ServerIsBusy` error. 
+## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to
+## reject some write requests with `ServerIsBusy` error.
 # soft-pending-compaction-bytes-limit = "192GB"
 
-## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to 
-## reject all write requests with `ServerIsBusy` error. 
+## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to
+## reject all write requests with `ServerIsBusy` error.
 # hard-pending-compaction-bytes-limit = "1024GB"
 
 [storage.io-rate-limit]
@@ -325,7 +459,7 @@
 ## PD endpoints.
 # endpoints = ["127.0.0.1:2379"]
 
-## The interval at which to retry a PD connection initialization.
+## The interval at which to retry a PD connection.
 ## Default is 300ms.
 # retry-interval = "300ms"
 
@@ -368,17 +502,27 @@
 ## Store heartbeat tick interval for reporting to PD.
 # pd-store-heartbeat-tick-interval = "10s"
 
+## Store min resolved ts tick interval for reporting to PD.
+# pd-report-min-resolved-ts-interval = "1s"
+
 ## The threshold of triggering Region split check.
 ## When Region size change exceeds this config, TiKV will check whether the Region should be split
 ## or not. To reduce the cost of scanning data in the checking process, you can set the value to
 ## 32MB during checking and set it back to the default value in normal operations.
-# region-split-check-diff = "6MB"
+## It's recommanded to set it to 1/16 of `region-split-size`.
+# region-split-check-diff = "16MB"
 
 ## The interval of triggering Region split check.
 # split-region-check-tick-interval = "10s"
 
 ## When the number of Raft entries exceeds the max size, TiKV rejects to propose the entry.
 # raft-entry-max-size = "8MB"
+
+## Broadcast the commit index to followers as soon as an entry is committed, instead of
+## waiting for the next append or heartbeat. Keeps a follower's stale-read safe-ts within one
+## round trip of the leader on regions that write and then go quiet, at the cost of one extra
+## small MsgAppend per follower per commit when no further write is pending.
+# raft-bcast-commit = false
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
@@ -390,11 +534,11 @@
 # raft-log-gc-threshold = 50
 
 ## When the entry count exceeds this value, GC will be forced to trigger.
-# raft-log-gc-count-limit = 73728
+# raft-log-gc-count-limit = 196608
 
 ## When the approximate size of Raft log entries exceeds this value, GC will be forced trigger.
 ## It's recommanded to set it to 3/4 of `region-split-size`.
-# raft-log-gc-size-limit = "72MB"
+# raft-log-gc-size-limit = "192MB"
 
 ## Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
 ## GC them after ticks `raft_log_reserve_max_ticks` times.
@@ -423,6 +567,15 @@
 ## exceeds `region-compact-tombstones-percent`.
 # region-compact-tombstones-percent = 30
 
+## The minimum number of duplicated MVCC keys to trigger manual compaction.
+# region-compact-min-redundant-rows = 50000
+
+## The minimum percentage of duplicated MVCC keys to trigger manual compaction.
+## It should be set between 1 and 100. Manual compaction is only triggered when the number of
+## duplicated MVCC keys exceeds `region-compact-min-redundant-rows` and the percentage of duplicated MVCC keys
+## exceeds `region-compact-redundant-rows-percent`.
+# region-compact-redundant-rows-percent = 20
+
 ## Interval to check whether to start a manual compaction for Lock Column Family.
 ## If written bytes reach `lock-cf-compact-bytes-threshold` for Lock Column Family, TiKV will
 ## trigger a manual compaction for Lock Column Family.
@@ -441,9 +594,22 @@
 ## Use how many threads to handle raft messages
 # store-pool-size = 2
 
+## Use how many threads to handle raft messages of regions demoted by
+## `enable-noisy-tenant-demotion`. Sized at startup; 0 means no such threads, and demotion
+## then cannot be enabled, online or otherwise.
+# store-low-priority-pool-size = 0
+
+## Move the regions of a resource group that resource control has marked noisy onto the
+## low-priority store pollers, so its raft work no longer delays other tenants' regions.
+## Requires `store-low-priority-pool-size` > 0. Online-configurable.
+## Attribution is per store and reads proposals, so a leader whose only traffic for a table is
+## read-index messages forwarded by followers is not demoted for it. API v1 table keys only;
+## not supported with `storage.engine = "raft-kv2"`.
+# enable-noisy-tenant-demotion = false
+
 ## Use how many threads to handle raft io tasks
 ## If it is 0, it means io tasks are handled in store threads.
-# store-io-pool-size = 0
+# store-io-pool-size = 1
 
 ## When the size of raft db writebatch exceeds this value, write will be triggered.
 # raft-write-size-limit = "1MB"
@@ -464,14 +630,14 @@
 ## When Region [a,e) size exceeds `region_max_size`, it will be split into several Regions [a,b),
 ## [b,c), [c,d), [d,e) and the size of [a,b), [b,c), [c,d) will be `region_split_size` (or a
 ## little larger).
-# region-max-size = "144MB"
-# region-split-size = "96MB"
+# region-max-size = "384MB"
+# region-split-size = "256MB"
 
 ## When the number of keys in Region [a,e) exceeds the `region_max_keys`, it will be split into
 ## several Regions [a,b), [b,c), [c,d), [d,e) and the number of keys in [a,b), [b,c), [c,d) will be
 ## `region_split_keys`.
-# region-max-keys = 1440000
-# region-split-keys = 960000
+# region-max-keys = 3840000
+# region-split-keys = 2560000
 
 ## Set to "mvcc" to do consistency check for MVCC data, or "raw" for raw data.
 # consistency-check-method = "mvcc"
@@ -506,16 +672,21 @@
 ## Value -1 means files opened are always kept open and RocksDB will prefetch index and filter
 ## blocks into block cache at startup. So if your database has a large working set, it will take
 ## several minutes to open the DB. You may need to increase this if your database has a large
-## working set. You can estimate the number of files based on `target-file-size-base` and
-## `target_file_size_multiplier` for level-based compaction.
+## working set. You can estimate the number of files based on `target-file-size-base` for
+## level-based compaction.
 # max-open-files = 40960
 
 ## Max size of RocksDB's MANIFEST file.
 ## For detailed explanation, please refer to https://github.com/facebook/rocksdb/wiki/MANIFEST
-# max-manifest-file-size = "128MB"
+# max-manifest-file-size = "256MB"
 
 ## If the value is `true`, the database will be created if it is missing.
 # create-if-missing = true
+
+## Enables TiKV's defense-in-depth check that successfully created RocksDB snapshots have
+## monotonically non-decreasing sequence numbers. It is enabled by default in debug builds and
+## disabled by default in release builds.
+# enable-snapshot-sequence-number-check = false
 
 ## RocksDB Write-Ahead Logs (WAL) recovery mode.
 ## "tolerate-corrupted-tail-records", tolerate incomplete record in trailing data on all logs;
@@ -548,20 +719,21 @@
 # wal-size-limit = 0
 
 ## Max RocksDB WAL size in total
+## When storage.engine is "raft-kv", default value is 4GB.
+## When storage.engine is "partitioned-raft-kv", default value is 1.
 # max-total-wal-size = "4GB"
 
-## RocksDB Statistics provides cumulative stats over time.
-## Turning statistics on will introduce about 5%-10% overhead for RocksDB, but it can help you to
-## know the internal status of RocksDB.
-# enable-statistics = true
-
 ## Dump statistics periodically in information logs.
-## Same as RocksDB's default value (10 min).
+## When storage.engine is "raft-kv", default value is 10m.
+## When storage.engine is "partitioned-raft-kv", default value is 0.
 # stats-dump-period = "10m"
 
-## Refer to: https://github.com/facebook/rocksdb/wiki/RocksDB-FAQ
-## If you want to use RocksDB on multi disks or spinning disks, you should set value at least 2MB.
-# compaction-readahead-size = 0
+## RocksDB 8.x compaction no longer relies on the old setup-time file hint path,
+## so TiKV keeps compaction readahead enabled by default instead of forcing it
+## to 0. Refer to: https://github.com/facebook/rocksdb/wiki/RocksDB-FAQ
+## If you want to use RocksDB on multi disks or spinning disks, you should set
+## value at least 2MB.
+# compaction-readahead-size = "2MB"
 
 ## Max buffer size that is used by WritableFileWrite.
 # writable-file-max-buffer-size = "1MB"
@@ -622,16 +794,26 @@
 ## RocksDB log levels
 # info-log-level = "info"
 
+## Memory usage limit for Raft Engine. Undersized write buffers will be flushed to satisfy the
+## requirement.
+##
+## No limit when not specified.
+##
+## When storage.engine is "raft-kv", default is no limit.
+## When storage.engine is "partitioned-raft-kv", default value is 25% of available system memory or
+## 15GiB, whichever is smaller.
+# write-buffer-limit = "0B"
+
 ## Options for `Titan`.
 [rocksdb.titan]
 ## Enables or disables `Titan`. Note that Titan is still an experimental feature. Once
 ## enabled, it can't fall back. Forced fallback may result in data loss.
-## default: false
-# enabled = false
+## Titan is default on since v7.6.0. This won't affect deployments existed before v7.6.0.
+# enabled = true
 
 ## Maximum number of threads of `Titan` background gc jobs.
-## default: 4
-# max-background-gc = 4
+## default: 1
+# max-background-gc = 1
 
 ## Options for "Default" Column Family, which stores actual user data.
 [rocksdb.defaultcf]
@@ -670,7 +852,7 @@
 ## The data block size. RocksDB compresses data based on the unit of block.
 ## Similar to page in other databases, block is the smallest unit cached in block-cache. Note that
 ## the block size specified here corresponds to uncompressed data.
-# block-size = "64KB"
+# block-size = "32KB"
 
 ## If you're doing point lookups you definitely want to turn bloom filters on. We use bloom filters
 ## to avoid unnecessary disk reads. Default bits_per_key is 10, which yields ~1% false positive
@@ -681,6 +863,12 @@
 ## `false` means one SST file one bloom filter, `true` means every block has a corresponding bloom
 ## filter.
 # block-based-bloom-filter = false
+
+## Use Ribbon filter for levels higher or equal to this value. Use non-block-based bloom filter for
+## lower levels. When this is set, `block-based-bloom-filter` will be ignored.
+## Only effective for `format-version` >= 5.
+## Disabled by default.
+## ribbon-filter-above-level = 0
 
 # level0-file-num-compaction-trigger = 4
 
@@ -778,6 +966,10 @@
 ## while using `Raw` mode.
 # optimize-filters-for-hits = true
 
+## Option to generate Bloom/Ribbon filters that minimize memory internal fragmentation.
+## Only effective for `format-version` >= 5.
+# optimize-filters-for-memory = false
+
 ## Enable compaction guard, which is an optimization to split SST files at TiKV region boundaries.
 ## The optimization can help reduce compaction IO, and allow us to use larger SST file size
 ## (thus less SST files overall) while making sure we can still efficiently cleanup stale data on
@@ -794,12 +986,86 @@
 ## for the same CF.
 # compaction-guard-max-output-file-size = "128M"
 
+## Available versions:
+##
+## 0 -- This version can be read by all TiKV releases. Doesn't support changing
+## checksum type (default is CRC32).
+##
+## 1 -- Can be read by all TiKV releases. Supports non-default checksum, like
+## xxHash. It is written by RocksDB when BlockBasedTableOptions::checksum is
+## something other than kCRC32c. (version 0 is silently upconverted)
+##
+## 2 -- Can be read by all TiKV releases. Changes the way we encode compressed
+## blocks with LZ4, BZip2 and Zlib compression.
+##
+## 3 -- Can be read by TiKV's versions since 2.1. Changes the way we encode the
+## keys in index blocks.
+## This option only affects newly written tables. When reading existing tables,
+## the information about version is read from the footer.
+##
+## 4 -- Can be read by TiKV's versions since 3.0. Changes the way we encode the
+## values in index blocks.
+## This option only affects newly written tables. When reading existing tables,
+## the information about version is read from the footer.
+##
+## 5 -- Can be read by TiKV's versions since 6.3. Full and partitioned filters
+## use a generally faster and more accurate Bloom filter implementation, with a
+## different schema.
+##
+## When storage.engine is "raft-kv", default value is 2.
+## When storage.engine is "partitioned-raft-kv", default value is 5.
+##
+# format-version = 2
+
+## If enabled, prepopulate warm/hot blocks (data, uncompressed dict, index and
+## filter blocks) which are already in memory into block cache at the time of
+## flush. On a flush, the block that is in memory (in memtables) get flushed
+## to the device. If using Direct IO, additional IO is incurred to read this
+## data back into memory again, which is avoided by enabling this option. This
+## further helps if the workload exhibits high temporal locality, where most
+## of the reads go to recently written data. This also helps in case of
+## Distributed FileSystem.
+##
+##   disabled:   kDisabled
+##   flush-only: kFlushOnly
+##
+# prepopulate-block-cache = "disabled"
+
+## Use the specified checksum type. Newly created table files will be
+## protected with this checksum type. Old table files will still be readable,
+## even though they have different checksum type.
+##
+##   no:       kNoChecksum
+##   crc32c:   kCRC32c
+##   xxhash:   kxxHash
+##   xxhash64: kxxHash64
+##   xxh3:     kXXH3 (supported since TiKV 6.2)
+##
+# checksum = "crc32c"
+
+## The maximum number of concurrent compaction tasks. 0 stands for no limit.
+# max-compactions = 0
+
+## SST files containing updates older than TTL will go through the compaction
+## process. This usually happens in a cascading way so that those entries
+## will be compacted to bottommost level/file. Disabled as default.
+##
+## Default: 0s.
+# ttl = "0s"
+
+## SST files older than this value will be picked up for compaction, and
+## re-written to the same level as they were before. Disabled as default.
+##
+## Default: 0s.
+# periodic-compaction-seconds = "0s"
+
 ## Options for "Default" Column Family for `Titan`.
 [rocksdb.defaultcf.titan]
 ## The smallest value to store in blob files. Value smaller than
 ## this threshold will be inlined in base DB.
-## default: 1KB
-# min-blob-size = "1KB"
+## The default value is 32KB since v7.6.0. But it won't affect deployments existed
+## before v7.6.0 of which the default value is 1KB.
+# min-blob-size = "32KB"
 
 ## The compression algorithm used to compress data in blob files.
 ## Compression method.
@@ -810,8 +1076,20 @@
 ##   lz4:    kLZ4Compression
 ##   lz4hc:  kLZ4HCCompression
 ##   zstd:   kZSTD
-## default: lz4
-# blob-file-compression = "lz4"
+## default: zstd
+# blob-file-compression = "zstd"
+
+## Set blob file zstd dictionary compression, default(0) will use zstd compression.
+## It is recommended to set the dictionary size to values such as 4k or 16k. Additionally,
+## the sample data size to train dictionary is of size 100X dictionary size innerly.
+## It has no effect when `blob-file-compression` is not `zstd`.
+## default: 0
+# zstd-dict-size = 0
+
+## Whether to share blob cache with block cache. If set to true, Titan would use the shared block
+## cache configured in `storage.block_cache` and ignore the setting of `blob-cache-size`.
+## default: true
+# shared-blob-cache = true
 
 ## Specifics cache size for blob records
 ## default: 0
@@ -853,7 +1131,7 @@
 [rocksdb.writecf]
 ## Recommend to set it the same as `rocksdb.defaultcf.compression-per-level`.
 # compression-per-level = ["no", "no", "lz4", "lz4", "lz4", "zstd", "zstd"]
-# block-size = "64KB"
+# block-size = "32KB"
 
 ## Recommend to set it the same as `rocksdb.defaultcf.write-buffer-size`.
 # write-buffer-size = "128MB"
@@ -878,6 +1156,10 @@
 # enable-compaction-guard = true
 # compaction-guard-min-output-file-size = "8M"
 # compaction-guard-max-output-file-size = "128M"
+# format-version = 2
+# prepopulate-block-cache = "disabled"
+# checksum = "crc32c"
+# max-compactions = 0
 
 [rocksdb.lockcf]
 # compression-per-level = ["no", "no", "no", "no", "no", "no", "no"]
@@ -899,6 +1181,10 @@
 # dynamic-level-bytes = true
 # optimize-filters-for-hits = false
 # enable-compaction-guard = false
+# format-version = 2
+# prepopulate-block-cache = "disabled"
+# checksum = "crc32c"
+# max-compactions = 0
 
 [raftdb]
 # max-background-jobs = 4
@@ -907,7 +1193,11 @@
 # max-manifest-file-size = "20MB"
 # create-if-missing = true
 
-# enable-statistics = true
+## Enables TiKV's defense-in-depth check that successfully created RocksDB snapshots have
+## monotonically non-decreasing sequence numbers. It is enabled by default in debug builds and
+## disabled by default in release builds.
+# enable-snapshot-sequence-number-check = false
+
 # stats-dump-period = "10m"
 
 ## Raft RocksDB WAL directory.
@@ -918,7 +1208,9 @@
 ## Do not set this config the same as `rocksdb.wal-dir`.
 # wal-dir = ""
 
-# compaction-readahead-size = 0
+## Keep compaction readahead enabled by default for the same reason as
+## `rocksdb.compaction-readahead-size`.
+# compaction-readahead-size = "2MB"
 # writable-file-max-buffer-size = "1MB"
 # use-direct-io-for-flush-and-compaction = false
 # enable-pipelined-write = true
@@ -958,6 +1250,10 @@
 # dynamic-level-bytes = true
 # optimize-filters-for-hits = true
 # enable-compaction-guard = false
+# format-version = 2
+# prepopulate-block-cache = "disabled"
+# checksum = "crc32c"
+# max-compactions = 0
 
 [raft-engine]
 ## Determines whether to use Raft Engine to store raft logs. When it is
@@ -978,12 +1274,6 @@
 ##
 ## If you set this configuration item to `0`, compression is disabled.
 # batch-compression-threshold = "8KB"
-
-## Specifies the maximum accumulative size of buffered writes. When this
-## configuration value is exceeded, buffered writes are flushed to the disk.
-##
-## If you set this configuration item to `0`, incremental sync is disabled.
-# bytes-per-sync = "4MB"
 
 ## Specifies the maximum size of log files. When a log file is larger than this
 ## value, it is rotated.
@@ -1018,23 +1308,56 @@
 ## When it's not set, 15% of available system memory will be used.
 # memory-limit = "1GB"
 
+## Version of the log file in Raft Engine.
+##
+## Candidates:
+##   1: Can be read by TiKV release 6.1 and above.
+##   2: Can be read by TiKV release 6.3 and above. Supports log recycling.
+##
+## Default: 2.
+# format-version = 2
+
+## Whether to recycle stale log files in Raft Engine.
+## If `true`, logically purged log files will be reserved for recycling.
+## Only available for `format-version` >= 2. This option is only
+## available when TiKV >= 6.3.x.
+##
+## Default: true.
+# enable-log-recycle = true
+
+## Whether to prepare log files for recycling when start.
+## If `true`, batch empty log files will be prepared for recycling when
+## starting engine.
+## Only available for `enable-log-reycle` is true.
+##
+## Default: false
+# prefill-for-recycle = false
+
 [security]
 ## The path for TLS certificates. Empty string means disabling secure connections.
 # ca-path = ""
 # cert-path = ""
 # key-path = ""
 # cert-allowed-cn = []
+# cert-allowed-san = []
 #
 ## Avoid outputing data (e.g. user keys) to info log. It currently does not avoid printing
 ## user data altogether, but greatly reduce those logs.
-## Default is false.
-# redact-info-log = false
+##
+## Candidates:
+##   true | "on": Avoid outputing raw data to info log, raw data will be replaced with "?".
+##   false | "off": Output raw data to info log.
+##   "marker": Encapsulate the raw data with "‹..›" to info log.
+##
+## Default is true.
+# redact-info-log = true
 
 ## Configurations for encryption at rest. Experimental.
 [security.encryption]
 ## Encryption method to use for data files.
-## Possible values are "plaintext", "aes128-ctr", "aes192-ctr" and "aes256-ctr". Value other than
-## "plaintext" means encryption is enabled, in which case master key must be specified.
+## Possible values are "plaintext", "aes128-ctr", "aes192-ctr", "aes256-ctr" and "sm4-ctr".
+## Value other than "plaintext" means encryption is enabled, in which case
+## master key must be specified.
 # data-encryption-method = "plaintext"
 
 ## Specifies how often TiKV rotates data encryption key.
@@ -1054,7 +1377,7 @@
 ##     Plaintext as master key means no master key is given and only applicable when
 ##     encryption is not enabled, i.e. data-encryption-method = "plaintext". This type doesn't
 ##     have sub-config items. Example:
-##     
+##
 ##     [security.encryption.master-key]
 ##     type = "plaintext"
 ##
@@ -1078,7 +1401,7 @@
 ##
 ##     Supply a custom encryption key stored in a file. It is recommended NOT to use in production,
 ##     as it breaks the purpose of encryption at rest, unless the file is stored in tempfs.
-##     The file must contain a 256-bits (32 bytes, regardless of key length implied by 
+##     The file must contain a 256-bits (32 bytes, regardless of key length implied by
 ##     data-encryption-method) key encoded as hex string and end with newline ("\n"). Example:
 ##
 ##     [security.encryption.master-key]
@@ -1112,20 +1435,27 @@
 ## When Backup region [a,e) size exceeds `sst-max-size`, it will be backuped into several Files [a,b),
 ## [b,c), [c,d), [d,e) and the size of [a,b), [b,c), [c,d) will be `sst-max-size` (or a
 ## little larger).
-# sst-max-size = "144MB"
+# sst-max-size = "384MB"
 
 ## Automatically reduce the number of backup threads when the current workload is high,
 ## in order to reduce impact on the cluster's performance during back up.
-# enable-auto-tune = true 
+# enable-auto-tune = true
 
-[log-backup] 
+## Enable GCP v2 external storage backend for backup/restore.
+# gcp-v2-enable = true
+
+[log-backup]
 ## Number of threads to perform backup stream tasks.
-## The default value is set to min(CPU_NUM * 0.5, 8).
+## The default value is CPU_NUM * 0.5, and limited to [2, 12].
 # num-threads = 8
 
 ## enable this feature. TiKV will starts watch related tasks in PD. and backup kv changes to storage accodring to task.
 ## The default value is false.
-# enable = false 
+# enable = true
+
+## Enable GCP v2 external storage backend for log-backup.
+## If not set, default is enabled.
+# gcp-v2-enable = true
 
 [backup.hadoop]
 ## let TiKV know how to find the hdfs shell command.
@@ -1138,7 +1468,10 @@
 
 [pessimistic-txn]
 ## The default and maximum delay before responding to TiDB when pessimistic
-## transactions encounter locks
+## transactions encounter locks.
+## After a lock owner change, a fair waiter is not re-registered in the
+## wait-for graph until this wait ends. Raising this value also raises
+## worst-case deadlock detection delay for those waits.
 # wait-for-lock-timeout = "1s"
 
 ## If more than one transaction is waiting for the same lock, only the one with smallest
@@ -1156,6 +1489,14 @@
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
 # in-memory = true
 
+## Control the memory size limit of pessimistic locks for one region. The pessimistic locks
+## would be written persistently if the memory usage exceeds the limit.
+# in-memory-peer-size-limit = "512KiB"
+
+## Control the memory size limit of pessimistic locks for one TiKV instance. The pessimistic
+## locks would be written persistently if the memory usage exceeds the limit.
+# in-memory-instance-size-limit = "100MiB"
+
 [gc]
 ## The number of keys to GC in one batch.
 # batch-keys = 512
@@ -1169,3 +1510,14 @@
 
 ## Garbage ratio threshold to trigger a GC.
 # ratio-threshold = 1.1
+
+[gc.auto-compaction]
+## Minimum estimated redundant bytes for admitting a region to automatic
+## compaction, even when its redundant-version count and ratio are below their
+## thresholds. The estimate includes reclaimable stale values in default CF.
+## The default aligns with classic raftstore's default
+## `coprocessor.region-max-size`; tune it separately when using a custom Region
+## size. Candidates admitted by this
+## threshold force bottommost-level compaction. Set to "0" to disable this
+## byte-based admission path.
+# redundant-bytes-threshold = "384MiB"

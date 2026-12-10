@@ -10,12 +10,12 @@ use codec::prelude::NumberDecoder;
 use tidb_query_codegen::rpn_fn;
 use tidb_query_common::{Error, Result};
 use tidb_query_datatype::{
+    EvalType, FieldTypeAccessor, FieldTypeFlag,
     codec::{
         collation::*,
         data_type::*,
         mysql::{Decimal, EnumDecoder, MAX_FSP},
     },
-    EvalType, FieldTypeAccessor, FieldTypeFlag,
 };
 use tipb::{Expr, ExprType, FieldType};
 
@@ -65,11 +65,11 @@ pub trait Extract: Sized {
 
 #[inline]
 fn type_error(eval_type: EvalType, expr_type: ExprType) -> Error {
-    return other_err!(
+    other_err!(
         "Unexpected ExprType {:?} and EvalType {:?}",
         expr_type,
         eval_type
-    );
+    )
 }
 
 impl Extract for Int {
@@ -161,8 +161,8 @@ impl InByCompare for Int {}
 impl InByCompare for Real {}
 impl InByCompare for Decimal {}
 impl InByCompare for Duration {}
-// DateTime requires TZInfo in context, and we cannot acquire it during metadata_mapper.
-// TODO: implement InByHash for DateTime.
+// DateTime requires TZInfo in context, and we cannot acquire it during
+// metadata_mapper. TODO: implement InByHash for DateTime.
 impl InByCompare for DateTime {}
 
 #[derive(Debug)]
@@ -399,18 +399,18 @@ pub fn compare_in_by_compare_json(args: &[Option<JsonRef>]) -> Result<Option<Int
 
 #[cfg(test)]
 mod tests {
-    use test::{black_box, Bencher};
+    use test::{Bencher, black_box};
     use tidb_query_datatype::{
+        Collation, FieldTypeTp,
         builder::FieldTypeBuilder,
         codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
         expr::EvalContext,
-        Collation, FieldTypeTp,
     };
     use tipb::{FieldType, ScalarFuncSig};
     use tipb_helper::ExprDefBuilder;
 
     use super::{super::map_expr_node_to_rpn_func, *};
-    use crate::{types::RpnFnMeta, RpnExpressionBuilder, RpnExpressionNode};
+    use crate::{RpnExpressionBuilder, RpnExpressionNode, types::RpnFnMeta};
 
     #[test]
     fn test_in_constant() {
@@ -821,14 +821,15 @@ mod tests {
         let logical_rows: &[usize] = &(0..1024).collect::<Vec<usize>>();
         profiler::start("./bench_compare_in.profile");
         b.iter(|| {
-            let result = black_box(&exp).eval(
-                black_box(&mut ctx),
-                black_box(schema),
-                black_box(&mut columns),
-                black_box(logical_rows),
-                black_box(1024),
-            );
-            assert!(result.is_ok());
+            black_box(&exp)
+                .eval(
+                    black_box(&mut ctx),
+                    black_box(schema),
+                    black_box(&mut columns),
+                    black_box(logical_rows),
+                    black_box(1024),
+                )
+                .unwrap();
         });
         profiler::stop();
     }

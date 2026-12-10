@@ -1,54 +1,86 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     collections::VecDeque,
     ffi::CString,
-    marker::{PhantomData, Unpin},
-    mem,
+    marker::Unpin,
     pin::Pin,
     result,
     sync::{
-        atomic::{AtomicI32, AtomicU8, Ordering},
         Arc, Mutex,
+        atomic::{AtomicI32, AtomicU8, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use collections::{HashMap, HashSet};
 use crossbeam::queue::ArrayQueue;
-use engine_traits::KvEngine;
 use futures::{
+    Future, Sink,
     channel::oneshot,
     compat::Future01CompatExt,
     ready,
     task::{Context, Poll, Waker},
-    Future, Sink,
 };
 use futures_timer::Delay;
 use grpcio::{
-    ChannelBuilder, ClientCStreamReceiver, ClientCStreamSender, Environment, RpcStatusCode,
-    WriteFlags,
+    CallOption, Channel, ChannelBuilder, ClientCStreamReceiver, ClientCStreamSender, Environment,
+    MetadataBuilder, RpcStatusCode, WriteFlags,
 };
+use grpcio_health::proto::HealthClient;
 use kvproto::{
-    raft_serverpb::{Done, RaftMessage},
+    raft_serverpb::{Done, RaftMessage, RaftSnapshotData},
     tikvpb::{BatchRaftMessage, TikvClient},
 };
+use protobuf::Message;
 use raft::SnapshotStatus;
-use raftstore::{errors::DiscardReason, router::RaftStoreRouter};
+use raftstore::errors::DiscardReason;
 use security::SecurityManager;
+use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
     lru::LruCache,
+    thread_name_prefix::RAFT_STREAM_THREAD,
+    time::{InstantExt, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
-    worker::Scheduler,
+    worker::{Scheduler, Worker},
 };
-use yatp::{task::future::TaskCell, ThreadPool};
+use yatp::{ThreadPool, task::future::TaskCell};
 
 use crate::server::{
-    self, load_statistics::ThreadLoadPool, metrics::*, snap::Task as SnapTask, Config,
-    StoreAddrResolver,
+    Config, StoreAddrResolver,
+    load_statistics::ThreadLoadPool,
+    metrics::*,
+    resolve::{Error as ResolveError, Result as ResolveResult},
+    snap::Task as SnapTask,
 };
+
+// This interval only throttles repeated warnings. Resolve attempts still use
+// `raft_client_max_backoff`, and their metrics are recorded on every attempt.
+const STORE_NOT_FOUND_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+// Implement health_controller::HealthChecker for HealthChecker to bridge with
+// health_controller
+impl health_controller::HealthChecker for HealthChecker {
+    fn get_all_max_latencies(&self) -> HashMap<u64, f64> {
+        self.get_all_max_latencies()
+    }
+}
+
+pub struct MetadataSourceStoreId {}
+
+impl MetadataSourceStoreId {
+    pub const KEY: &'static str = "source_store_id";
+
+    pub fn parse(value: &[u8]) -> u64 {
+        let value = std::str::from_utf8(value).unwrap();
+        value.parse::<u64>().unwrap()
+    }
+
+    pub fn format(id: u64) -> String {
+        format!("{}", id)
+    }
+}
 
 static CONN_ID: AtomicI32 = AtomicI32::new(0);
 
@@ -76,7 +108,7 @@ impl From<u8> for ConnState {
 
 /// A quick queue for sending raft messages.
 struct Queue {
-    buf: ArrayQueue<RaftMessage>,
+    buf: ArrayQueue<(RaftMessage, Instant)>,
     conn_state: AtomicU8,
     waker: Mutex<Option<Waker>>,
 }
@@ -97,9 +129,9 @@ impl Queue {
     /// finally.
     ///
     /// True when the message is pushed into queue otherwise false.
-    fn push(&self, msg: RaftMessage) -> Result<(), DiscardReason> {
+    fn push(&self, msg_with_time: (RaftMessage, Instant)) -> Result<(), DiscardReason> {
         match self.conn_state.load(Ordering::SeqCst).into() {
-            ConnState::Established => match self.buf.push(msg) {
+            ConnState::Established => match self.buf.push(msg_with_time) {
                 Ok(()) => Ok(()),
                 Err(_) => Err(DiscardReason::Full),
             },
@@ -129,16 +161,17 @@ impl Queue {
     }
 
     /// Gets message from the head of the queue.
-    fn try_pop(&self) -> Option<RaftMessage> {
+    fn try_pop(&self) -> Option<(RaftMessage, Instant)> {
         self.buf.pop()
     }
 
-    /// Same as `try_pop` but register interest on readiness when `None` is returned.
+    /// Same as `try_pop` but register interest on readiness when `None` is
+    /// returned.
     ///
     /// The method should be called in polling context. If the queue is empty,
     /// it will register current polling task for notifications.
     #[inline]
-    fn pop(&self, ctx: &Context<'_>) -> Option<RaftMessage> {
+    fn pop(&self, ctx: &Context<'_>) -> Option<(RaftMessage, Instant)> {
         self.buf.pop().or_else(|| {
             {
                 let mut waker = self.waker.lock().unwrap();
@@ -157,7 +190,7 @@ trait Buffer {
     /// A full buffer should be flushed successfully before calling `push`.
     fn full(&self) -> bool;
     /// Pushes the message into buffer.
-    fn push(&mut self, msg: RaftMessage);
+    fn push(&mut self, msg_with_time: (RaftMessage, Instant));
     /// Checks if the batch is empty.
     fn empty(&self) -> bool;
     /// Flushes the message to grpc.
@@ -177,8 +210,8 @@ trait Buffer {
 
 /// A buffer for BatchRaftMessage.
 struct BatchMessageBuffer {
-    batch: BatchRaftMessage,
-    overflowing: Option<RaftMessage>,
+    batch: Vec<(RaftMessage, Instant)>,
+    overflowing: Option<(RaftMessage, Instant)>,
     size: usize,
     cfg: Config,
     cfg_tracker: Tracker<Config>,
@@ -193,7 +226,7 @@ impl BatchMessageBuffer {
         let cfg_tracker = Arc::clone(global_cfg_track).tracker("raft-client-buffer".into());
         let cfg = global_cfg_track.value().clone();
         BatchMessageBuffer {
-            batch: BatchRaftMessage::default(),
+            batch: Vec::with_capacity(cfg.raft_msg_max_batch_size),
             overflowing: None,
             size: 0,
             cfg,
@@ -225,7 +258,7 @@ impl BatchMessageBuffer {
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.batch = BatchRaftMessage::default();
+        self.batch.clear();
         self.size = 0;
         self.overflowing = None;
         // try refresh config
@@ -242,32 +275,44 @@ impl Buffer for BatchMessageBuffer {
     }
 
     #[inline]
-    fn push(&mut self, msg: RaftMessage) {
-        let msg_size = Self::message_size(&msg);
-        // To avoid building too large batch, we limit each batch's size. Since `msg_size`
-        // is estimated, `GRPC_SEND_MSG_BUF` is reserved for errors.
+    fn push(&mut self, msg_with_time: (RaftMessage, Instant)) {
+        let msg_size = Self::message_size(&msg_with_time.0);
+        // To avoid building too large batch, we limit each batch's size. Since
+        // `msg_size` is estimated, `GRPC_SEND_MSG_BUF` is reserved for errors.
         if self.size > 0
             && (self.size + msg_size + self.cfg.raft_client_grpc_send_msg_buffer
                 >= self.cfg.max_grpc_send_msg_len as usize
-                || self.batch.get_msgs().len() >= self.cfg.raft_msg_max_batch_size)
+                || self.batch.len() >= self.cfg.raft_msg_max_batch_size)
         {
-            self.overflowing = Some(msg);
+            self.overflowing = Some(msg_with_time);
             return;
         }
         self.size += msg_size;
-        self.batch.mut_msgs().push(msg);
+        self.batch.push(msg_with_time);
     }
 
     #[inline]
     fn empty(&self) -> bool {
-        self.batch.get_msgs().is_empty()
+        self.batch.is_empty()
     }
 
     #[inline]
     fn flush(&mut self, sender: &mut ClientCStreamSender<BatchRaftMessage>) -> grpcio::Result<()> {
-        let batch = mem::take(&mut self.batch);
+        let mut batch_msgs = BatchRaftMessage::default();
+        self.batch.drain(..).for_each(|(msg, time)| {
+            RAFT_MESSAGE_DURATION
+                .send_wait
+                .observe(time.saturating_elapsed().as_secs_f64());
+            batch_msgs.msgs.push(msg);
+        });
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        batch_msgs.last_observed_time = now;
+
         let res = Pin::new(sender).start_send((
-            batch,
+            batch_msgs,
             WriteFlags::default().buffer_hint(self.overflowing.is_some()),
         ));
 
@@ -276,9 +321,10 @@ impl Buffer for BatchMessageBuffer {
             self.push(more);
         }
 
-        // try refresh config after flush. `max_grpc_send_msg_len` and `raft_msg_max_batch_size`
-        // can impact the buffer push logic, but since they are soft restriction, we check config change
-        // at here to avoid affact performance since `push` is a hot path.
+        // try refresh config after flush. `max_grpc_send_msg_len` and
+        // `raft_msg_max_batch_size` can impact the buffer push logic, but since
+        // they are soft restriction, we check config change at here to avoid
+        // affact performance since `push` is a hot path.
         self.maybe_refresh_config();
 
         res
@@ -321,8 +367,8 @@ impl Buffer for MessageBuffer {
     }
 
     #[inline]
-    fn push(&mut self, msg: RaftMessage) {
-        self.batch.push_back(msg);
+    fn push(&mut self, msg_with_time: (RaftMessage, Instant)) {
+        self.batch.push_back(msg_with_time.0);
     }
 
     #[inline]
@@ -344,18 +390,16 @@ impl Buffer for MessageBuffer {
 }
 
 /// Reporter reports whether a snapshot is sent successfully.
-struct SnapshotReporter<T, E> {
-    raft_router: T,
-    engine: PhantomData<E>,
+struct SnapshotReporter<R> {
+    raft_router: R,
     region_id: u64,
     to_peer_id: u64,
     to_store_id: u64,
 }
 
-impl<T, E> SnapshotReporter<T, E>
+impl<R> SnapshotReporter<R>
 where
-    T: RaftStoreRouter<E> + 'static,
-    E: KvEngine,
+    R: RaftExtension + 'static,
 {
     pub fn report(&self, status: SnapshotStatus) {
         debug!(
@@ -372,43 +416,21 @@ where
                 .inc();
         }
 
-        if let Err(e) =
-            self.raft_router
-                .report_snapshot_status(self.region_id, self.to_peer_id, status)
-        {
-            error!(?e;
-                "report snapshot to peer failes";
-                "to_peer_id" => self.to_peer_id,
-                "to_store_id" => self.to_store_id,
-                "region_id" => self.region_id,
-            );
-        }
+        self.raft_router
+            .report_snapshot_status(self.region_id, self.to_peer_id, status);
     }
 }
 
-fn report_unreachable<R, E>(router: &R, msg: &RaftMessage)
-where
-    R: RaftStoreRouter<E>,
-    E: KvEngine,
-{
+fn report_unreachable(router: &impl RaftExtension, msg: &RaftMessage) {
     let to_peer = msg.get_to_peer();
     if msg.get_message().has_snapshot() {
         let store = to_peer.store_id.to_string();
         REPORT_FAILURE_MSG_COUNTER
             .with_label_values(&["snapshot", &*store])
             .inc();
-        let res = router.report_snapshot_status(msg.region_id, to_peer.id, SnapshotStatus::Failure);
-        if let Err(e) = res {
-            error!(
-                ?e;
-                "reporting snapshot to peer fails";
-                "to_peer_id" => to_peer.id,
-                "to_store_id" => to_peer.store_id,
-                "region_id" => msg.region_id,
-            );
-        }
+        router.report_snapshot_status(msg.region_id, to_peer.id, SnapshotStatus::Failure);
     }
-    let _ = router.report_unreachable(msg.region_id, to_peer.id);
+    router.report_peer_unreachable(msg.region_id, to_peer.id);
 }
 
 fn grpc_error_is_unimplemented(e: &grpcio::Error) -> bool {
@@ -420,7 +442,7 @@ fn grpc_error_is_unimplemented(e: &grpcio::Error) -> bool {
 }
 
 /// Struct tracks the lifetime of a `raft` or `batch_raft` RPC.
-struct AsyncRaftSender<R, M, B, E> {
+struct AsyncRaftSender<R, M, B> {
     sender: ClientCStreamSender<M>,
     queue: Arc<Queue>,
     buffer: B,
@@ -428,23 +450,20 @@ struct AsyncRaftSender<R, M, B, E> {
     snap_scheduler: Scheduler<SnapTask>,
     addr: String,
     flush_timeout: Option<Delay>,
-    _engine: PhantomData<E>,
 }
 
-impl<R, M, B, E> AsyncRaftSender<R, M, B, E>
+impl<R, M, B> AsyncRaftSender<R, M, B>
 where
-    R: RaftStoreRouter<E> + 'static,
+    R: RaftExtension + 'static,
     B: Buffer<OutputMessage = M>,
-    E: KvEngine,
 {
-    fn new_snapshot_reporter(&self, msg: &RaftMessage) -> SnapshotReporter<R, E> {
+    fn new_snapshot_reporter(&self, msg: &RaftMessage) -> SnapshotReporter<R> {
         let region_id = msg.get_region_id();
         let to_peer_id = msg.get_to_peer().get_id();
         let to_store_id = msg.get_to_peer().get_store_id();
 
         SnapshotReporter {
             raft_router: self.router.clone(),
-            engine: PhantomData,
             region_id,
             to_peer_id,
             to_store_id,
@@ -477,25 +496,34 @@ where
 
     fn fill_msg(&mut self, ctx: &Context<'_>) {
         while !self.buffer.full() {
-            let msg = match self.queue.pop(ctx) {
-                Some(msg) => msg,
+            let msg_with_time = match self.queue.pop(ctx) {
+                Some(msg_with_time) => msg_with_time,
                 None => return,
             };
-            if msg.get_message().has_snapshot() {
-                self.send_snapshot_sock(msg);
-                continue;
-            } else {
-                self.buffer.push(msg);
+            if msg_with_time.0.get_message().has_snapshot() {
+                let mut snapshot = RaftSnapshotData::default();
+                snapshot
+                    .merge_from_bytes(msg_with_time.0.get_message().get_snapshot().get_data())
+                    .unwrap();
+                // Witness's snapshot must be empty, no need to send snapshot files, report
+                // immediately
+                if !snapshot.get_meta().get_for_witness() {
+                    self.send_snapshot_sock(msg_with_time.0);
+                    continue;
+                } else {
+                    let rep = self.new_snapshot_reporter(&msg_with_time.0);
+                    rep.report(SnapshotStatus::Finish);
+                }
             }
+            self.buffer.push(msg_with_time);
         }
     }
 }
 
-impl<R, M, B, E> Future for AsyncRaftSender<R, M, B, E>
+impl<R, M, B> Future for AsyncRaftSender<R, M, B>
 where
-    R: RaftStoreRouter<E> + Unpin + 'static,
+    R: RaftExtension + Unpin + 'static,
     B: Buffer<OutputMessage = M> + Unpin,
-    E: KvEngine,
 {
     type Output = grpcio::Result<()>;
 
@@ -533,7 +561,8 @@ where
                     RAFT_MESSAGE_FLUSH_COUNTER.full.inc_by(1);
                 }
 
-                // So either enough messages are batched up or don't need to wait or wait timeouts.
+                // So either enough messages are batched up or don't need to wait or wait
+                // timeouts.
                 s.flush_timeout.take();
                 ready!(Poll::Ready(s.buffer.flush(&mut s.sender)))?;
                 continue;
@@ -547,42 +576,57 @@ where
     }
 }
 
-struct RaftCall<R, M, B, E> {
-    sender: AsyncRaftSender<R, M, B, E>,
+#[derive(PartialEq)]
+enum RaftCallRes {
+    // the call is not supported, probably due to visiting to older version TiKV
+    Fallback,
+    // the connection is aborted or closed
+    Disconnected,
+}
+
+struct RaftCall<R, M, B> {
+    sender: AsyncRaftSender<R, M, B>,
     receiver: ClientCStreamReceiver<Done>,
-    lifetime: Option<oneshot::Sender<()>>,
+    lifetime: Option<oneshot::Sender<RaftCallRes>>,
     store_id: u64,
 }
 
-impl<R, M, B, E> RaftCall<R, M, B, E>
+impl<R, M, B> RaftCall<R, M, B>
 where
-    R: RaftStoreRouter<E> + Unpin + 'static,
+    R: RaftExtension + Unpin + 'static,
     B: Buffer<OutputMessage = M> + Unpin,
-    E: KvEngine,
 {
-    fn clean_up(&mut self, sink_err: Option<grpcio::Error>, recv_err: Option<grpcio::Error>) {
-        error!("connection aborted"; "store_id" => self.store_id, "sink_error" => ?sink_err, "receiver_err" => ?recv_err, "addr" => %self.sender.addr);
-
-        if let Some(tx) = self.lifetime.take() {
-            let should_fallback = [sink_err, recv_err]
-                .iter()
-                .any(|e| e.as_ref().map_or(false, grpc_error_is_unimplemented));
-            if should_fallback {
-                // Asks backend to fallback.
-                let _ = tx.send(());
-                return;
-            }
-        }
-        self.sender.router.broadcast_unreachable(self.store_id);
-    }
-
     async fn poll(&mut self) {
         let res = futures::join!(&mut self.sender, &mut self.receiver);
         if let (Ok(()), Ok(Done { .. })) = res {
             info!("connection close"; "store_id" => self.store_id, "addr" => %self.sender.addr);
+            if let Some(tx) = self.lifetime.take() {
+                let _ = tx.send(RaftCallRes::Disconnected);
+            }
             return;
         }
-        self.clean_up(res.0.err(), res.1.err());
+
+        let (sink_err, recv_err) = (res.0.err(), res.1.err());
+        warn!(
+            "connection aborted";
+            "store_id" => self.store_id,
+            "sink_error" => ?sink_err,
+            "receiver_err" => ?recv_err,
+            "addr" => %self.sender.addr,
+        );
+        if let Some(tx) = self.lifetime.take() {
+            let should_fallback = [sink_err, recv_err]
+                .iter()
+                .any(|e| e.as_ref().is_some_and(grpc_error_is_unimplemented));
+
+            let res = if should_fallback {
+                // Asks backend to fallback.
+                RaftCallRes::Fallback
+            } else {
+                RaftCallRes::Disconnected
+            };
+            let _ = tx.send(res);
+        }
     }
 }
 
@@ -621,20 +665,19 @@ impl<S, R> ConnectionBuilder<S, R> {
 
 /// StreamBackEnd watches lifetime of a connection and handles reconnecting,
 /// spawn new RPC.
-struct StreamBackEnd<S, R, E> {
+struct StreamBackEnd<S, R> {
+    self_store_id: u64,
     store_id: u64,
     queue: Arc<Queue>,
     builder: ConnectionBuilder<S, R>,
-    engine: PhantomData<E>,
 }
 
-impl<S, R, E> StreamBackEnd<S, R, E>
+impl<S, R> StreamBackEnd<S, R>
 where
     S: StoreAddrResolver,
-    R: RaftStoreRouter<E> + Unpin + 'static,
-    E: KvEngine,
+    R: RaftExtension + Unpin + 'static,
 {
-    fn resolve(&self) -> impl Future<Output = server::Result<String>> {
+    fn resolve(&self) -> impl Future<Output = ResolveResult<String>> {
         let (tx, rx) = oneshot::channel();
         let store_id = self.store_id;
         let res = self.builder.resolver.resolve(
@@ -646,10 +689,9 @@ where
                     // local variables without return.
                     let mut transport_on_resolve_fp = || {
                         fail_point!(_ON_RESOLVE_FP, |sid| if let Some(sid) = sid {
-                            use std::mem;
                             let sid: u64 = sid.parse().unwrap();
                             if sid == store_id {
-                                mem::swap(&mut addr, &mut Err(box_err!("injected failure")));
+                                addr = Err(box_err!("injected failure"));
                                 // Sleep some time to avoid race between enqueuing message and
                                 // resolving address.
                                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -665,7 +707,7 @@ where
             res?;
             match rx.await {
                 Ok(a) => a,
-                Err(_) => Err(server::Error::Other(
+                Err(_) => Err(ResolveError::Other(
                     "failed to receive resolve result".into(),
                 )),
             }
@@ -675,15 +717,15 @@ where
     fn clear_pending_message(&self, reason: &str) {
         let len = self.queue.len();
         for _ in 0..len {
-            let msg = self.queue.try_pop().unwrap();
-            report_unreachable(&self.builder.router, &msg)
+            let msg_with_time = self.queue.try_pop().unwrap();
+            report_unreachable(&self.builder.router, &msg_with_time.0)
         }
         REPORT_FAILURE_MSG_COUNTER
             .with_label_values(&[reason, &self.store_id.to_string()])
             .inc_by(len as u64);
     }
 
-    fn connect(&self, addr: &str) -> TikvClient {
+    fn connect(&self, addr: &str) -> Channel {
         info!("server: new connection with tikv endpoint"; "addr" => addr, "store_id" => self.store_id);
 
         let cfg = self.builder.cfg.value();
@@ -692,17 +734,21 @@ where
             .keepalive_time(cfg.grpc_keepalive_time.0)
             .keepalive_timeout(cfg.grpc_keepalive_timeout.0)
             .default_compression_algorithm(cfg.grpc_compression_algorithm())
+            .default_gzip_compression_level(cfg.grpc_gzip_compression_level)
+            .default_grpc_min_message_size_to_compress(cfg.grpc_min_message_size_to_compress)
+            .max_reconnect_backoff(cfg.raft_client_max_backoff.0)
+            .initial_reconnect_backoff(cfg.raft_client_initial_reconnect_backoff.0)
             // hack: so it's different args, grpc will always create a new connection.
             .raw_cfg_int(
                 CString::new("random id").unwrap(),
                 CONN_ID.fetch_add(1, Ordering::SeqCst),
             );
-        let channel = self.builder.security_mgr.connect(cb, addr);
-        TikvClient::new(channel)
+        self.builder.security_mgr.connect(cb, addr)
     }
 
-    fn batch_call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<()> {
-        let (batch_sink, batch_stream) = client.batch_raft().unwrap();
+    fn batch_call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {
+        let (batch_sink, batch_stream) = client.batch_raft_opt(self.get_call_option()).unwrap();
+
         let (tx, rx) = oneshot::channel();
         let mut call = RaftCall {
             sender: AsyncRaftSender {
@@ -713,7 +759,6 @@ where
                 snap_scheduler: self.builder.snap_scheduler.clone(),
                 addr,
                 flush_timeout: None,
-                _engine: PhantomData::<E>,
             },
             receiver: batch_stream,
             lifetime: Some(tx),
@@ -726,8 +771,9 @@ where
         rx
     }
 
-    fn call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<()> {
-        let (sink, stream) = client.raft().unwrap();
+    fn call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {
+        let (sink, stream) = client.raft_opt(self.get_call_option()).unwrap();
+
         let (tx, rx) = oneshot::channel();
         let mut call = RaftCall {
             sender: AsyncRaftSender {
@@ -738,7 +784,6 @@ where
                 snap_scheduler: self.builder.snap_scheduler.clone(),
                 addr,
                 flush_timeout: None,
-                _engine: PhantomData::<E>,
             },
             receiver: stream,
             lifetime: Some(tx),
@@ -749,24 +794,34 @@ where
         });
         rx
     }
+
+    fn get_call_option(&self) -> CallOption {
+        let mut metadata = MetadataBuilder::with_capacity(1);
+        let value = MetadataSourceStoreId::format(self.self_store_id);
+        metadata
+            .add_str(MetadataSourceStoreId::KEY, &value)
+            .unwrap();
+        CallOption::default().headers(metadata.build())
+    }
 }
 
-async fn maybe_backoff(backoff: Duration, last_wake_time: &mut Instant, retry_times: &mut u32) {
-    if *retry_times == 0 {
-        return;
-    }
-    let timeout = backoff * cmp::min(*retry_times, 5);
+async fn maybe_backoff(backoff: Duration, last_wake_time: &mut Option<Instant>) {
     let now = Instant::now();
-    if *last_wake_time + timeout < now {
-        // We have spent long enough time in last retry, no need to backoff again.
-        *last_wake_time = now;
-        *retry_times = 0;
+    if let Some(last) = *last_wake_time {
+        if last + backoff < now {
+            // We have spent long enough time in last retry, no need to backoff again.
+            *last_wake_time = Some(now);
+            return;
+        }
+    } else {
+        *last_wake_time = Some(now);
         return;
     }
-    if let Err(e) = GLOBAL_TIMER_HANDLE.delay(now + timeout).compat().await {
+
+    if let Err(e) = GLOBAL_TIMER_HANDLE.delay(now + backoff).compat().await {
         error_unknown!(?e; "failed to backoff");
     }
-    *last_wake_time = Instant::now();
+    *last_wake_time = Some(Instant::now());
 }
 
 /// A future that drives the life cycle of a connection.
@@ -779,76 +834,191 @@ async fn maybe_backoff(backoff: Duration, last_wake_time: &mut Instant, retry_ti
 /// 4. fallback to legacy API if incompatible
 ///
 /// Every failure during the process should trigger retry automatically.
-async fn start<S, R, E>(
-    back_end: StreamBackEnd<S, R, E>,
+async fn start<S, R>(
+    back_end: StreamBackEnd<S, R>,
     conn_id: usize,
     pool: Arc<Mutex<ConnectionPool>>,
 ) where
     S: StoreAddrResolver + Send,
-    R: RaftStoreRouter<E> + Unpin + Send + 'static,
-    E: KvEngine,
+    R: RaftExtension + Unpin + Send + 'static,
 {
-    let mut last_wake_time = Instant::now();
-    let mut retry_times = 0;
-    let backoff_duration = back_end.builder.cfg.value().raft_client_backoff_step.0;
+    let mut last_wake_time = None;
+    let backoff_duration = back_end.builder.cfg.value().raft_client_max_backoff.0;
+    let mut addr_channel = None;
+    let mut begin = None;
+    let mut try_count = 0;
     loop {
-        maybe_backoff(backoff_duration, &mut last_wake_time, &mut retry_times).await;
-        retry_times += 1;
+        if begin.is_none() {
+            begin = Some(Instant::now());
+        }
+        try_count += 1;
+        maybe_backoff(backoff_duration, &mut last_wake_time).await;
         let f = back_end.resolve();
         let addr = match f.await {
             Ok(addr) => {
                 RESOLVE_STORE_COUNTER.with_label_values(&["success"]).inc();
+                // End the current not-found episode so a later recurrence is
+                // reported immediately instead of inheriting the old throttle.
+                pool.lock()
+                    .unwrap()
+                    .not_found_stores
+                    .remove(&back_end.store_id);
                 info!("resolve store address ok"; "store_id" => back_end.store_id, "addr" => %addr);
                 addr
             }
             Err(e) => {
                 RESOLVE_STORE_COUNTER.with_label_values(&["failed"]).inc();
                 back_end.clear_pending_message("resolve");
-                error_unknown!(?e; "resolve store address failed"; "store_id" => back_end.store_id,);
-                // TOMBSTONE
-                if format!("{}", e).contains("has been removed") {
-                    let mut pool = pool.lock().unwrap();
-                    if let Some(s) = pool.connections.remove(&(back_end.store_id, conn_id)) {
-                        s.set_conn_state(ConnState::Disconnected);
+                match e {
+                    ResolveError::StoreTombstone(_) => {
+                        error_unknown!(?e; "resolve store address failed"; "store_id" => back_end.store_id,);
+                        let mut pool = pool.lock().unwrap();
+                        if let Some(conn_info) =
+                            pool.connections.remove(&(back_end.store_id, conn_id))
+                        {
+                            conn_info.queue.set_conn_state(ConnState::Disconnected);
+                        }
+                        // Tombstone is terminal for this connection, so its
+                        // transient not-found logging state is no longer useful.
+                        pool.not_found_stores.remove(&back_end.store_id);
+                        pool.tombstone_stores.insert(back_end.store_id);
+                        return;
                     }
-                    pool.tombstone_stores.insert(back_end.store_id);
-                    return;
+                    ResolveError::StoreNotFound(_) => {
+                        // PD not-found is ambiguous: the store may register
+                        // later. Keep retrying while suppressing log floods.
+                        let should_log = pool
+                            .lock()
+                            .unwrap()
+                            .should_log_store_not_found(back_end.store_id, Instant::now());
+                        if should_log {
+                            warn!("store is not found in PD, retrying resolve";
+                                "store_id" => back_end.store_id,
+                                "retry_interval" => ?backoff_duration,
+                            );
+                        }
+                    }
+                    _ => {
+                        error_unknown!(?e; "resolve store address failed"; "store_id" => back_end.store_id,);
+                    }
                 }
                 continue;
             }
         };
-        let client = back_end.connect(&addr);
+
+        // reuse channel if the address is the same.
+        if addr_channel
+            .as_ref()
+            .is_none_or(|(_, prev_addr)| prev_addr != &addr)
+        {
+            addr_channel = Some((back_end.connect(&addr), addr.clone()));
+        }
+        let channel = addr_channel.as_ref().unwrap().0.clone();
+
+        debug!("connecting to store"; "store_id" => back_end.store_id, "addr" => %addr);
+        if !channel.wait_for_connected(backoff_duration).await {
+            warn!("wait connect timeout"; "store_id" => back_end.store_id, "addr" => addr);
+
+            // Clears pending messages to avoid consuming high memory when one node is
+            // shutdown.
+            back_end.clear_pending_message("unreachable");
+
+            back_end
+                .builder
+                .router
+                .report_store_unreachable(back_end.store_id);
+            continue;
+        } else {
+            let wait_conn_duration = begin.unwrap_or_else(Instant::now).elapsed();
+            info!("connection established";
+                "store_id" => back_end.store_id,
+                "addr" => %addr,
+                "cost" => ?wait_conn_duration,
+                "msg_count" => ?back_end.queue.len(),
+                "try_count" => try_count,
+            );
+            RAFT_CLIENT_WAIT_CONN_READY_DURATION_HISTOGRAM_VEC
+                .with_label_values(&[addr.as_str()])
+                .observe(duration_to_sec(wait_conn_duration));
+            begin = None;
+            try_count = 0;
+
+            // Update the channel in ConnectionPool for health check
+            {
+                let mut pool_guard = pool.lock().unwrap();
+                if let Some(conn_info) = pool_guard
+                    .connections
+                    .get_mut(&(back_end.store_id, conn_id))
+                {
+                    conn_info.channel = Some(channel.clone());
+                }
+            }
+        }
+
+        let client = TikvClient::new(channel);
         let f = back_end.batch_call(&client, addr.clone());
-        let mut res = f.await;
-        if res == Ok(()) {
-            // If the call is setup successfully, it will never finish. Returning `Ok(())` means the
-            // batch_call is not supported, we are probably connect to an old version of TiKV. So we
-            // need to fallback to use legacy API.
+        let mut res = f.await; // block here until the stream call is closed or aborted.
+        if res == Ok(RaftCallRes::Fallback) {
+            // If the call is setup successfully, it will never finish. Returning
+            // `UnImplemented` means the batch_call is not supported, we are probably
+            // connect to an old version of TiKV. So we need to fallback to use
+            // legacy API.
             let f = back_end.call(&client, addr.clone());
             res = f.await;
         }
         match res {
-            Ok(()) => {
+            Ok(RaftCallRes::Fallback) => {
                 error!("connection fail"; "store_id" => back_end.store_id, "addr" => addr, "err" => "require fallback even with legacy API");
             }
-            Err(_) => {
-                error!("connection abort"; "store_id" => back_end.store_id, "addr" => addr);
-                if retry_times > 1 {
-                    // Clears pending messages to avoid consuming high memory when one node is shutdown.
-                    back_end.clear_pending_message("unreachable");
-                } else {
-                    // At least report failure in metrics.
-                    REPORT_FAILURE_MSG_COUNTER
-                        .with_label_values(&["unreachable", &back_end.store_id.to_string()])
-                        .inc_by(1);
-                }
+            // Err(_) should be tx is dropped
+            Ok(RaftCallRes::Disconnected) | Err(_) => {
+                warn!("connection abort"; "store_id" => back_end.store_id, "addr" => addr);
+                REPORT_FAILURE_MSG_COUNTER
+                    .with_label_values(&["unreachable", &back_end.store_id.to_string()])
+                    .inc_by(1);
                 back_end
                     .builder
                     .router
-                    .broadcast_unreachable(back_end.store_id);
+                    .report_store_unreachable(back_end.store_id);
+                addr_channel = None;
+
+                // Clear the channel when connection is lost
+                {
+                    let mut pool_guard = pool.lock().unwrap();
+                    if let Some(conn_info) = pool_guard
+                        .connections
+                        .get_mut(&(back_end.store_id, conn_id))
+                    {
+                        conn_info.channel = None;
+                    }
+                }
             }
         }
     }
+}
+
+/// Connection information for a specific store connection.
+///
+/// This struct contains the essential components needed to manage a connection
+/// to a remote TiKV store, including message queuing and gRPC channel
+/// management.
+struct ConnectionInfo {
+    /// Message queue for buffering raft messages before sending.
+    ///
+    /// The queue is shared between the sender (RaftClient) and the background
+    /// connection task. It handles connection states
+    /// (established/paused/disconnected) and provides backpressure when
+    /// full.
+    queue: Arc<Queue>,
+
+    /// Optional gRPC channel for the connection.
+    ///
+    /// This is `None` when the connection is not established or has been lost.
+    /// When `Some`, it contains an active gRPC channel that can be used for
+    /// health checks and other communication with the remote store.
+    /// The channel is updated by the background connection task when the
+    /// connection state changes.
+    channel: Option<Channel>,
 }
 
 /// A global connection pool.
@@ -857,20 +1027,43 @@ async fn start<S, R, E>(
 /// from the struct, all cache clone should also remove it at some time.
 #[derive(Default)]
 struct ConnectionPool {
-    connections: HashMap<(u64, usize), Arc<Queue>>,
+    connections: HashMap<(u64, usize), ConnectionInfo>,
     tombstone_stores: HashSet<u64>,
+    // Stores in the current not-found episode, mapped to their last warning
+    // time. Unlike `tombstone_stores`, entries are removed after resolution.
+    not_found_stores: HashMap<u64, Instant>,
     store_allowlist: Vec<u64>,
 }
 
 impl ConnectionPool {
+    /// Returns whether this not-found attempt should emit a warning and records
+    /// `now` when it does. The caller still retries and updates metrics either
+    /// way.
+    fn should_log_store_not_found(&mut self, store_id: u64, now: Instant) -> bool {
+        if self
+            .not_found_stores
+            .get(&store_id)
+            .is_some_and(|last_log| {
+                now.saturating_duration_since(*last_log) < STORE_NOT_FOUND_LOG_INTERVAL
+            })
+        {
+            return false;
+        }
+        self.not_found_stores.insert(store_id, now);
+        true
+    }
+
     fn set_store_allowlist(&mut self, stores: Vec<u64>) {
         self.store_allowlist = stores;
-        for (&(store_id, _), q) in self.connections.iter() {
+        let need_pause_check = !self.store_allowlist.is_empty();
+        let allowlist = &self.store_allowlist;
+
+        for (&(store_id, _), conn_info) in self.connections.iter_mut() {
             let mut state = ConnState::Established;
-            if self.need_pause(store_id) {
+            if need_pause_check && !allowlist.contains(&store_id) {
                 state = ConnState::Paused;
             }
-            q.set_conn_state(state);
+            conn_info.queue.set_conn_state(state);
         }
     }
 
@@ -897,44 +1090,79 @@ struct CachedQueue {
 /// ```text
 /// for m in msgs {
 ///     if !raft_client.send(m) {
-///         // handle error.   
+///         // handle error.
 ///     }
 /// }
 /// raft_client.flush();
 /// ```
-pub struct RaftClient<S, R, E> {
+pub struct RaftClient<S, R> {
+    self_store_id: u64,
     pool: Arc<Mutex<ConnectionPool>>,
     cache: LruCache<(u64, usize), CachedQueue>,
     need_flush: Vec<(u64, usize)>,
     full_stores: Vec<(u64, usize)>,
     future_pool: Arc<ThreadPool<TaskCell>>,
     builder: ConnectionBuilder<S, R>,
-    engine: PhantomData<E>,
     last_hash: (u64, u64),
+
+    health_checker: HealthChecker,
 }
 
-impl<S, R, E> RaftClient<S, R, E>
+impl<S, R> RaftClient<S, R>
 where
     S: StoreAddrResolver + Send + 'static,
-    R: RaftStoreRouter<E> + Unpin + Send + 'static,
-    E: KvEngine,
+    R: RaftExtension + Unpin + Send + 'static,
 {
-    pub fn new(builder: ConnectionBuilder<S, R>) -> RaftClient<S, R, E> {
+    pub fn new(
+        self_store_id: u64,
+        builder: ConnectionBuilder<S, R>,
+        inspect_interval: Duration,
+        background_worker: Worker,
+    ) -> Self {
         let future_pool = Arc::new(
-            yatp::Builder::new(thd_name!("raft-stream"))
+            yatp::Builder::new(thd_name!(RAFT_STREAM_THREAD))
                 .max_thread_count(1)
                 .build_future_pool(),
         );
+        let pool: Arc<Mutex<ConnectionPool>> = Arc::default();
+        let health_checker = HealthChecker::new(
+            self_store_id,
+            pool.clone(),
+            inspect_interval,
+            background_worker.clone(),
+        );
         RaftClient {
-            pool: Arc::default(),
+            self_store_id,
+            pool,
             cache: LruCache::with_capacity_and_sample(0, 7),
             need_flush: vec![],
             full_stores: vec![],
             future_pool,
             builder,
-            engine: PhantomData::<E>,
             last_hash: (0, 0),
+            health_checker,
         }
+    }
+
+    // Start the network inspection
+    pub fn start_network_inspection(&self) {
+        let health_checker = self.health_checker.clone();
+        self.future_pool.spawn(async move {
+            health_checker.run().await;
+        });
+    }
+
+    /// Get the maximum latency for a specific store. Just for test
+    /// Returns the latency in milliseconds, or None if no latency recorded for
+    /// this store
+    pub fn get_max_latency(&self, store_id: u64) -> Option<f64> {
+        self.health_checker.get_max_latency(store_id)
+    }
+
+    /// Get all maximum latencies. Just for test
+    /// Returns a HashMap of store_id -> max_latency_ms
+    pub fn get_all_max_latencies(&self) -> HashMap<u64, f64> {
+        self.health_checker.get_all_max_latencies()
     }
 
     /// Loads connection from pool.
@@ -951,28 +1179,33 @@ where
                 return false;
             }
             let need_pause = pool.need_pause(store_id);
-            let conn = pool
+            let conn_info = pool
                 .connections
                 .entry((store_id, conn_id))
                 .or_insert_with(|| {
-                    let queue = Arc::new(Queue::with_capacity(
-                        self.builder.cfg.value().raft_client_queue_size,
-                    ));
+                    let queue_capacity = {
+                        let cfg = self.builder.cfg.value();
+                        cfg.raft_client_queue_size / cfg.grpc_raft_conn_num
+                    };
+                    let queue = Arc::new(Queue::with_capacity(queue_capacity));
                     if need_pause {
                         queue.set_conn_state(ConnState::Paused);
                     }
                     let back_end = StreamBackEnd {
+                        self_store_id: self.self_store_id,
                         store_id,
                         queue: queue.clone(),
                         builder: self.builder.clone(),
-                        engine: PhantomData::<E>,
                     };
                     self.future_pool
                         .spawn(start(back_end, conn_id, self.pool.clone()));
-                    queue
-                })
-                .clone();
-            (conn, pool.connections.len())
+                    ConnectionInfo {
+                        queue: queue.clone(),
+                        channel: None,
+                    }
+                });
+            let queue = conn_info.queue.clone();
+            (queue, pool.connections.len())
         };
         self.cache.resize(pool_len);
         self.cache.insert(
@@ -988,10 +1221,11 @@ where
 
     /// Sends a message.
     ///
-    /// If the message fails to be sent, false is returned. Returning true means the message is
-    /// enqueued to buffer. Caller is expected to call `flush` to ensure all buffered messages
-    /// are sent out.
+    /// If the message fails to be sent, false is returned. Returning true means
+    /// the message is enqueued to buffer. Caller is expected to call `flush` to
+    /// ensure all buffered messages are sent out.
     pub fn send(&mut self, msg: RaftMessage) -> result::Result<(), DiscardReason> {
+        let wait_send_start = Instant::now();
         let store_id = msg.get_to_peer().store_id;
         let grpc_raft_conn_num = self.builder.cfg.value().grpc_raft_conn_num as u64;
         let conn_id = if grpc_raft_conn_num == 1 {
@@ -1029,7 +1263,7 @@ where
         transport_on_send_store_fp();
         loop {
             if let Some(s) = self.cache.get_mut(&(store_id, conn_id)) {
-                match s.queue.push(msg) {
+                match s.queue.push((msg, wait_send_start)) {
                     Ok(_) => {
                         if !s.dirty {
                             s.dirty = true;
@@ -1099,9 +1333,9 @@ where
                 continue;
             }
             let l = self.pool.lock().unwrap();
-            if let Some(q) = l.connections.get(id) {
+            if let Some(conn_info) = l.connections.get(id) {
                 counter += 1;
-                q.notify();
+                conn_info.queue.notify();
             }
         }
         self.need_flush.clear();
@@ -1115,24 +1349,338 @@ where
         let mut p = self.pool.lock().unwrap();
         p.set_store_allowlist(stores);
     }
+
+    pub fn get_health_checker(&self) -> HealthChecker {
+        self.health_checker.clone()
+    }
 }
 
-impl<S, R, E> Clone for RaftClient<S, R, E>
+impl<S, R> Clone for RaftClient<S, R>
 where
     S: Clone,
     R: Clone,
 {
     fn clone(&self) -> Self {
         RaftClient {
+            self_store_id: self.self_store_id,
             pool: self.pool.clone(),
             cache: LruCache::with_capacity_and_sample(0, 7),
             need_flush: vec![],
             full_stores: vec![],
             future_pool: self.future_pool.clone(),
             builder: self.builder.clone(),
-            engine: PhantomData::<E>,
             last_hash: (0, 0),
+            health_checker: self.health_checker.clone(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct HealthChecker {
+    self_store_id: u64,
+    pool: Arc<Mutex<ConnectionPool>>,
+    inspect_interval: Duration,
+    // Store shutdown senders for each store inspection task
+    task_handles: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    background_worker: Worker,
+    // Store the maximum latency and its timestamp that began to check for each store (in
+    // milliseconds, Instant)
+    max_latencies: Arc<Mutex<HashMap<u64, (f64, Instant)>>>,
+}
+
+impl HealthChecker {
+    fn new(
+        self_store_id: u64,
+        pool: Arc<Mutex<ConnectionPool>>,
+        inspect_interval: Duration,
+        background_worker: Worker,
+    ) -> Self {
+        HealthChecker {
+            self_store_id,
+            pool,
+            inspect_interval,
+            task_handles: Arc::new(Mutex::new(HashMap::default())),
+            background_worker,
+            max_latencies: Arc::new(Mutex::new(HashMap::default())),
+        }
+    }
+
+    /// Main control loop that manages inspection tasks for all stores
+    pub async fn run(&self) {
+        if self.inspect_interval.is_zero() {
+            info!("Network inspection is disabled.");
+            return;
+        }
+        let mut watched_stores = HashSet::default();
+        let check_interval = (|| {
+            fail_point!("network_inspection_interval", |_| {
+                Duration::from_millis(10)
+            });
+            Duration::from_secs(30)
+        })();
+
+        loop {
+            // Check current stores in the pool
+            let current_stores: HashSet<u64> = {
+                let pool_guard = self.pool.lock().unwrap();
+                pool_guard
+                    .connections
+                    .keys()
+                    .map(|(store_id, _)| *store_id)
+                    .collect()
+            };
+
+            // Find stores that need to be added
+            for store_id in current_stores.difference(&watched_stores) {
+                self.start_store_inspection(*store_id);
+            }
+
+            // Find stores that need to be removed
+            for store_id in watched_stores.difference(&current_stores) {
+                self.stop_store_inspection(*store_id);
+            }
+
+            watched_stores = current_stores;
+            if let Err(e) = GLOBAL_TIMER_HANDLE
+                .delay(Instant::now() + check_interval)
+                .compat()
+                .await
+            {
+                error!("failed to delay in store inspection management"; "error" => ?e);
+            }
+        }
+    }
+
+    /// Start inspection task for a specific store
+    fn start_store_inspection(&self, store_id: u64) {
+        info!("Starting health check inspection for store"; "store_id" => store_id);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        // Store the shutdown sender
+        {
+            let mut handles = self.task_handles.lock().unwrap();
+            handles.insert(store_id, shutdown_tx);
+        }
+
+        // Spawn the inspection task using the background worker
+        let pool = self.pool.clone();
+        let inspect_interval = self.inspect_interval;
+        let max_latencies = self.max_latencies.clone();
+        let self_store_id = self.self_store_id;
+
+        self.background_worker.spawn_async_task(async move {
+            Self::store_inspection_loop(
+                self_store_id,
+                store_id,
+                pool,
+                inspect_interval,
+                max_latencies,
+                shutdown_rx,
+            )
+            .await;
+        });
+    }
+
+    /// Stop inspection task for a specific store
+    fn stop_store_inspection(&self, store_id: u64) {
+        info!("Stopping health check inspection for store"; "store_id" => store_id);
+
+        let shutdown_tx = {
+            let mut handles = self.task_handles.lock().unwrap();
+            handles.remove(&store_id)
+        };
+
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Main inspection loop for a single store
+    async fn store_inspection_loop(
+        self_store_id: u64,
+        store_id: u64,
+        pool: Arc<Mutex<ConnectionPool>>,
+        inspect_interval: Duration,
+        max_latencies: Arc<Mutex<HashMap<u64, (f64, Instant)>>>,
+        mut shutdown_rx: oneshot::Receiver<()>,
+    ) {
+        let mut last_check_time = Instant::now();
+
+        loop {
+            // Check if we should shutdown
+            if let Ok(Some(())) = shutdown_rx.try_recv() {
+                info!("Shutting down health check inspection for store"; "store_id" => store_id);
+                // Reset max latency for this store
+                {
+                    let mut max_latencies = max_latencies.lock().unwrap();
+                    max_latencies.remove(&store_id);
+                }
+                break;
+            }
+
+            // Wait for the specified interval
+            if let Err(e) = GLOBAL_TIMER_HANDLE
+                .delay(last_check_time + inspect_interval)
+                .compat()
+                .await
+            {
+                error!("failed to latency in network inspection"; "store_id" => store_id, "error" => ?e);
+                continue;
+            }
+
+            last_check_time = Instant::now();
+
+            // Get connections for this specific store
+            let store_connections: Vec<(usize, Arc<Queue>, Option<Channel>)> = {
+                let pool_guard = pool.lock().unwrap();
+                pool_guard
+                    .connections
+                    .iter()
+                    .filter_map(|((sid, conn_id), conn_info)| {
+                        if *sid == store_id {
+                            Some((*conn_id, conn_info.queue.clone(), conn_info.channel.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+
+            // If no connections for this store, continue
+            if store_connections.is_empty() {
+                continue;
+            }
+
+            // Perform health check for each connection of this store
+            for (conn_id, queue, channel_opt) in store_connections {
+                // Skip if the connection is not established
+                if queue.conn_state.load(Ordering::SeqCst) != ConnState::Established as u8 {
+                    continue;
+                }
+
+                // Get the channel if available
+                if let Some(channel) = channel_opt {
+                    Self::perform_health_check(
+                        self_store_id,
+                        store_id,
+                        conn_id,
+                        channel,
+                        max_latencies.clone(),
+                    )
+                    .await;
+
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn perform_health_check(
+        self_store_id: u64,
+        store_id: u64,
+        conn_id: usize,
+        channel: Channel,
+        max_latencies: Arc<Mutex<HashMap<u64, (f64, Instant)>>>,
+    ) {
+        let start_time = Instant::now();
+
+        let health_client = HealthClient::new(channel);
+
+        let mut req = grpcio_health::proto::HealthCheckRequest::new();
+        req.set_service("".to_string()); // Empty service name for overall health
+
+        // Slow score calculation algorithm
+        //   1. By default, the latency is sampled every 100ms, and latencies exceeding
+        //      1s are considered timeouts.
+        //   2. A slow score is calculated every 3 samples. If there are n timeouts in
+        //      the 3 samples, the slow score is multiplied by 2^(n/3).
+        // If a request does not return within 5s, it will resulting in 40(4s) timeout
+        // samples. Thus, the slow score will reach 2^(40/3) > 100. Since the upper
+        // limit of the slow score (100) has already been reached, the probing
+        // can be stopped.
+        let call_opt = CallOption::default().timeout(Duration::from_secs(5));
+
+        let now = Instant::now();
+        {
+            let mut latencies = max_latencies.lock().unwrap();
+            latencies.entry(store_id).insert_entry((0.0, now));
+        }
+        match health_client.check_async_opt(&req, call_opt) {
+            Ok(resp_future) => {
+                let _ = resp_future.await;
+                let elapsed = start_time.elapsed();
+
+                let latency_ms = elapsed.as_secs_f64() * 1000.0;
+                {
+                    let mut latencies = max_latencies.lock().unwrap();
+                    let entry = latencies.entry(store_id).or_insert((0.0, now));
+                    entry.0 = latency_ms;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to create health check request";
+                    "self_store_id" => self_store_id,
+                    "store_id" => store_id,
+                    "conn_id" => conn_id,
+                    "error" => ?e
+                );
+            }
+        }
+    }
+
+    /// Get the maximum latency for a specific store
+    /// Returns the latency in milliseconds, or None if no latency recorded for
+    /// this store
+    /// This method just for test
+    pub fn get_max_latency(&self, store_id: u64) -> Option<f64> {
+        let latencies = self.max_latencies.lock().unwrap();
+        let now = Instant::now();
+        latencies.get(&store_id).map(|(lat, ts)| {
+            if *lat == 0.0 {
+                now.duration_since(*ts).as_secs_f64() * 1000.
+            } else {
+                *lat
+            }
+        })
+    }
+
+    /// Get all maximum latencies
+    /// Returns a HashMap of store_id -> max_latency_ms
+    pub fn get_all_max_latencies(&self) -> HashMap<u64, f64> {
+        let latencies = self.max_latencies.lock().unwrap();
+        let now = Instant::now();
+        latencies
+            .iter()
+            .map(|(k, (lat, ts))| {
+                let ret = if *lat == 0.0 {
+                    now.duration_since(*ts).as_secs_f64() * 1000.
+                } else {
+                    *lat
+                };
+                (*k, ret)
+            })
+            .collect()
+    }
+}
+
+impl Drop for HealthChecker {
+    fn drop(&mut self) {
+        info!(
+            "Shutting down HealthChecker, sending shutdown signals to all running inspection tasks"
+        );
+
+        // Send shutdown signals to all running inspection tasks
+        let mut handles = self.task_handles.lock().unwrap();
+        for (store_id, shutdown_tx) in handles.drain() {
+            info!("Sending shutdown signal to inspection task for store"; "store_id" => store_id);
+            if shutdown_tx.send(()).is_err() {
+                warn!("Failed to send shutdown signal to inspection task for store"; "store_id" => store_id);
+            }
+        }
+
+        info!("HealthChecker shutdown complete, all inspection tasks signaled to stop");
     }
 }
 
@@ -1145,6 +1693,23 @@ mod tests {
 
     use super::*;
     use crate::server::load_statistics::ThreadLoadPool;
+
+    #[test]
+    fn test_store_not_found_log_throttle() {
+        let mut pool = ConnectionPool::default();
+        let now = Instant::now();
+
+        assert!(pool.should_log_store_not_found(1, now));
+        assert!(!pool.should_log_store_not_found(
+            1,
+            now + STORE_NOT_FOUND_LOG_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(pool.should_log_store_not_found(1, now + STORE_NOT_FOUND_LOG_INTERVAL));
+        assert!(pool.should_log_store_not_found(2, now));
+
+        pool.not_found_stores.remove(&1);
+        assert!(pool.should_log_store_not_found(1, now));
+    }
 
     #[test]
     fn test_push_raft_message_with_context() {
@@ -1168,7 +1733,7 @@ mod tests {
             if i != 0 {
                 msg.mut_message().set_context(context.into());
             }
-            msg_buf.push(msg);
+            msg_buf.push((msg, Instant::now()));
         }
         assert!(msg_buf.full());
     }
@@ -1196,7 +1761,7 @@ mod tests {
             if i != 0 {
                 msg.set_extra_ctx(ctx);
             }
-            msg_buf.push(msg);
+            msg_buf.push((msg, Instant::now()));
         }
         assert!(msg_buf.full());
     }
@@ -1226,22 +1791,25 @@ mod tests {
 
         let default_grpc_msg_len = msg_buf.cfg.max_grpc_send_msg_len as usize;
         let max_msg_len = default_grpc_msg_len - msg_buf.cfg.raft_client_grpc_send_msg_buffer;
-        msg_buf.push(new_test_msg(max_msg_len));
+        msg_buf.push((new_test_msg(max_msg_len), Instant::now()));
         assert!(!msg_buf.full());
-        msg_buf.push(new_test_msg(1));
+        msg_buf.push((new_test_msg(1), Instant::now()));
         assert!(msg_buf.full());
 
         // update config
-        version_track.update(|cfg| cfg.max_grpc_send_msg_len *= 2);
+        let _ = version_track.update(|cfg| -> Result<(), ()> {
+            cfg.max_grpc_send_msg_len *= 2;
+            Ok(())
+        });
         msg_buf.clear();
 
         let new_max_msg_len =
             default_grpc_msg_len * 2 - msg_buf.cfg.raft_client_grpc_send_msg_buffer;
         for _i in 0..2 {
-            msg_buf.push(new_test_msg(new_max_msg_len / 2 - 1));
+            msg_buf.push((new_test_msg(new_max_msg_len / 2 - 1), Instant::now()));
             assert!(!msg_buf.full());
         }
-        msg_buf.push(new_test_msg(2));
+        msg_buf.push((new_test_msg(2), Instant::now()));
         assert!(msg_buf.full());
     }
 
@@ -1255,12 +1823,104 @@ mod tests {
 
         b.iter(|| {
             for _i in 0..10 {
-                msg_buf.push(test::black_box(new_test_msg(1024)));
+                msg_buf.push(test::black_box((new_test_msg(1024), Instant::now())));
             }
             // run clear to mock flush.
             msg_buf.clear();
 
             test::black_box(&mut msg_buf);
         });
+    }
+
+    #[test]
+    fn test_health_checker_creation() {
+        let self_store_id = 1;
+        let pool: Arc<Mutex<ConnectionPool>> = Arc::default();
+        let interval = Duration::from_millis(100);
+        let background_worker = Worker::new("test-worker");
+
+        let health_checker =
+            HealthChecker::new(self_store_id, pool.clone(), interval, background_worker);
+
+        assert_eq!(health_checker.self_store_id, self_store_id);
+        assert!(Arc::ptr_eq(&health_checker.pool, &pool));
+        assert_eq!(health_checker.inspect_interval, interval);
+        assert!(health_checker.task_handles.lock().unwrap().is_empty());
+        assert!(health_checker.max_latencies.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_health_checker_latency_management() {
+        let self_store_id = 1;
+        let pool: Arc<Mutex<ConnectionPool>> = Arc::default();
+        let interval = Duration::from_millis(100);
+        let background_worker = Worker::new("test-worker");
+
+        let health_checker = HealthChecker::new(self_store_id, pool, interval, background_worker);
+
+        // Manually add some latencies for testing
+        use std::{thread::sleep, time::Duration as StdDuration};
+        let now = Instant::now();
+        {
+            let mut latencies = health_checker.max_latencies.lock().unwrap();
+            latencies.insert(1, (100.5, now));
+            latencies.insert(2, (200.8, now));
+            latencies.insert(3, (300.2, now));
+        }
+
+        // Test get
+        assert_eq!(health_checker.get_max_latency(1), Some(100.5));
+        assert_eq!(health_checker.get_max_latency(2), Some(200.8));
+        assert_eq!(health_checker.get_max_latency(4), None);
+
+        let all_latencies = health_checker.get_all_max_latencies();
+        assert_eq!(all_latencies.len(), 3);
+        assert_eq!(all_latencies[&1], 100.5);
+        assert_eq!(all_latencies[&2], 200.8);
+        assert_eq!(all_latencies[&3], 300.2);
+
+        let now = Instant::now();
+        {
+            let mut latencies = health_checker.max_latencies.lock().unwrap();
+            latencies.insert(1, (0.0, now));
+        }
+        sleep(StdDuration::from_millis(200));
+        let v = health_checker.get_max_latency(1).unwrap();
+        assert_ge!(v, 200.0);
+
+        let all_latencies = health_checker.get_all_max_latencies();
+        assert_eq!(all_latencies.len(), 3);
+        assert_ge!(all_latencies[&1], 200.0);
+        assert_eq!(all_latencies[&2], 200.8);
+        assert_eq!(all_latencies[&3], 300.2);
+    }
+
+    #[tokio::test]
+    async fn test_health_checker_start_stop_store_inspection() {
+        let self_store_id = 1;
+        let pool: Arc<Mutex<ConnectionPool>> = Arc::default();
+        let interval = Duration::from_millis(50);
+        let background_worker = Worker::new("test-worker");
+
+        let health_checker = HealthChecker::new(self_store_id, pool, interval, background_worker);
+        let store_id = 2;
+
+        // Start inspection for a store
+        health_checker.start_store_inspection(store_id);
+
+        // Verify the task handle was added
+        {
+            let handles = health_checker.task_handles.lock().unwrap();
+            assert!(handles.contains_key(&store_id));
+        }
+
+        // Stop inspection for the store
+        health_checker.stop_store_inspection(store_id);
+
+        // Verify the task handle was removed
+        {
+            let handles = health_checker.task_handles.lock().unwrap();
+            assert!(!handles.contains_key(&store_id));
+        }
     }
 }

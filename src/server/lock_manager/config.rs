@@ -3,14 +3,14 @@
 use std::{
     error::Error,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 use serde::de::{Deserialize, Deserializer, IntoDeserializer};
-use tikv_util::config::ReadableDuration;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use super::{
     deadlock::Scheduler as DeadlockScheduler, waiter_manager::Scheduler as WaiterMgrScheduler,
@@ -20,6 +20,10 @@ use super::{
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    /// Default and maximum pessimistic lock wait. After a lock owner change, a
+    /// fair waiter is not re-registered in the wait-for graph until this
+    /// wait ends, so raising this also raises worst-case deadlock detection
+    /// delay for those waits.
     #[serde(deserialize_with = "readable_duration_or_u64")]
     pub wait_for_lock_timeout: ReadableDuration,
     #[serde(deserialize_with = "readable_duration_or_u64")]
@@ -27,10 +31,15 @@ pub struct Config {
     /// Whether to enable the pipelined pessimistic lock feature.
     pub pipelined: bool,
     /// Whether to enable the in-memory pessimistic lock feature.
-    /// It will take effect only if the `pipelined` config is true because
-    /// we assume that the success rate of pessimistic transactions is important to
-    /// people who disable the pipelined pessimistic lock feature.
+    /// It will take effect only if the `pipelined` config is true because we
+    /// assume that the success rate of pessimistic transactions is important
+    /// to people who disable the pipelined pessimistic lock feature.
     pub in_memory: bool,
+    /// The maximum size of the in-memory pessimistic locks of one region peer.
+    pub in_memory_peer_size_limit: ReadableSize,
+    /// The maximum size of the in-memory pessimistic locks in the TiKV
+    /// instance.
+    pub in_memory_instance_size_limit: ReadableSize,
 }
 
 // u64 is for backward compatibility since v3.x uses it.
@@ -62,6 +71,8 @@ impl Default for Config {
             wake_up_delay_duration: ReadableDuration::millis(20),
             pipelined: true,
             in_memory: true,
+            in_memory_peer_size_limit: ReadableSize::kb(512),
+            in_memory_instance_size_limit: ReadableSize::mb(100),
         }
     }
 }
@@ -80,6 +91,9 @@ pub struct LockManagerConfigManager {
     pub detector_scheduler: DeadlockScheduler,
     pub pipelined: Arc<AtomicBool>,
     pub in_memory: Arc<AtomicBool>,
+    pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub in_memory_peer_size_limit: Arc<AtomicU64>,
+    pub in_memory_instance_size_limit: Arc<AtomicU64>,
 }
 
 impl LockManagerConfigManager {
@@ -88,34 +102,57 @@ impl LockManagerConfigManager {
         detector_scheduler: DeadlockScheduler,
         pipelined: Arc<AtomicBool>,
         in_memory: Arc<AtomicBool>,
+        wake_up_delay_duration_ms: Arc<AtomicU64>,
+        in_memory_peer_size_limit: Arc<AtomicU64>,
+        in_memory_instance_size_limit: Arc<AtomicU64>,
     ) -> Self {
         LockManagerConfigManager {
             waiter_mgr_scheduler,
             detector_scheduler,
             pipelined,
             in_memory,
+            wake_up_delay_duration_ms,
+            in_memory_peer_size_limit,
+            in_memory_instance_size_limit,
         }
     }
 }
 
 impl ConfigManager for LockManagerConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        match (
-            change.remove("wait_for_lock_timeout").map(Into::into),
-            change.remove("wake_up_delay_duration").map(Into::into),
-        ) {
-            (timeout @ Some(_), delay) => {
-                self.waiter_mgr_scheduler.change_config(timeout, delay);
-                self.detector_scheduler.change_ttl(timeout.unwrap().into());
-            }
-            (None, delay @ Some(_)) => self.waiter_mgr_scheduler.change_config(None, delay),
-            (None, None) => {}
-        };
+        if let Some(p) = change.remove("wait_for_lock_timeout").map(Into::into) {
+            self.waiter_mgr_scheduler.change_config(Some(p));
+            self.detector_scheduler.change_ttl(p.into());
+        }
+        if let Some(p) = change
+            .remove("wake_up_delay_duration")
+            .map(ReadableDuration::from)
+        {
+            info!(
+                "Waiter manager config changed";
+                "wake_up_delay_duration" => %p,
+            );
+            self.wake_up_delay_duration_ms
+                .store(p.as_millis(), Ordering::Relaxed);
+        }
         if let Some(p) = change.remove("pipelined").map(Into::into) {
             self.pipelined.store(p, Ordering::Relaxed);
         }
         if let Some(p) = change.remove("in_memory").map(Into::into) {
             self.in_memory.store(p, Ordering::Relaxed);
+        }
+        if let Some(p) = change
+            .remove("in_memory_peer_size_limit")
+            .map(ReadableSize::from)
+        {
+            self.in_memory_peer_size_limit.store(p.0, Ordering::Relaxed);
+        }
+        if let Some(p) = change
+            .remove("in_memory_instance_size_limit")
+            .map(ReadableSize::from)
+        {
+            self.in_memory_instance_size_limit
+                .store(p.0, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -133,12 +170,16 @@ mod tests {
         wake-up-delay-duration = 100
         pipelined = false
         in-memory = false
+        in-memory-peer-size-limit = "512KiB"
+        in-memory-instance-size-limit = "100MiB"
         "#;
 
         let config: Config = toml::from_str(conf).unwrap();
         assert_eq!(config.wait_for_lock_timeout.as_millis(), 10);
         assert_eq!(config.wake_up_delay_duration.as_millis(), 100);
-        assert_eq!(config.pipelined, false);
-        assert_eq!(config.in_memory, false);
+        assert!(!config.pipelined);
+        assert!(!config.in_memory);
+        assert_eq!(config.in_memory_peer_size_limit.0, 512 << 10);
+        assert_eq!(config.in_memory_instance_size_limit.0, 100 << 20);
     }
 }

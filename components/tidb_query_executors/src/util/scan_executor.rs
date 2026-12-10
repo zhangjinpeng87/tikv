@@ -1,15 +1,20 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+use api_version::{KvFormat, keyspace::KvPairEntry};
+use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use tidb_query_common::{
-    storage::{
-        scanner::{RangesScanner, RangesScannerOptions},
-        IntervalRange, Range, Storage,
-    },
     Result,
+    metrics::{ExecutorName, record_executor_work},
+    storage::{
+        IntervalRange, Range, Storage,
+        scanner::{RangesScanner, RangesScannerOptions},
+    },
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
 use tipb::{ColumnInfo, FieldType};
+use txn_types::TimeStamp;
 
 use crate::interface::*;
 
@@ -25,32 +30,51 @@ pub trait ScanExecutorImpl: Send {
 
     /// Accepts a key value pair and fills the column vector.
     ///
-    /// The column vector does not need to be regular when there are errors during this process.
-    /// However if there is no error, the column vector must be regular.
+    /// The column vector does not need to be regular when there are errors
+    /// during this process. However if there is no error, the column vector
+    /// must be regular.
     fn process_kv_pair(
         &mut self,
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<TimeStamp>,
     ) -> Result<()>;
 }
 
-/// A shared executor implementation for both table scan and index scan. Implementation differences
-/// between table scan and index scan are further given via `ScanExecutorImpl`.
-pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl> {
+/// A shared executor implementation for both table scan and index scan.
+/// Implementation differences between table scan and index scan are further
+/// given via `ScanExecutorImpl`.
+pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F: KvFormat> {
+    executor_name: ExecutorName,
+
     /// The internal scanning implementation.
     imp: I,
 
     /// The scanner that scans over ranges.
-    scanner: RangesScanner<S>,
+    scanner: RangesScanner<S, F>,
 
-    /// A flag indicating whether this executor is ended. When table is drained or there was an
-    /// error scanning the table, this flag will be set to `true` and `next_batch` should be never
-    /// called again.
+    /// A flag indicating whether this executor is ended. When table is drained
+    /// or there was an error scanning the table, this flag will be set to
+    /// `true` and `next_batch` should be never called again.
     is_ended: bool,
+
+    /// The row sampler of an Analyze request. It is `None` unless the
+    /// request samples rows for NDV. Without it, no row is skipped.
+    ///
+    /// With it, `fill_column_vec` skips a visible row with probability
+    /// `1 - keep_rate` before `process_kv_pair` fills the column vectors.
+    row_sampler: Option<RowSampler>,
+}
+
+struct RowSampler {
+    /// The probability that a visible row is kept.
+    keep_rate: f64,
+    rng: StdRng,
 }
 
 pub struct ScanExecutorOptions<S, I> {
+    pub executor_name: ExecutorName,
     pub imp: I,
     pub storage: S,
     pub key_ranges: Vec<KeyRange>,
@@ -58,11 +82,13 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_key_only: bool,
     pub accept_point_range: bool,
     pub is_scanned_range_aware: bool,
+    pub load_commit_ts: bool,
 }
 
-impl<S: Storage, I: ScanExecutorImpl> ScanExecutor<S, I> {
+impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     pub fn new(
         ScanExecutorOptions {
+            executor_name,
             imp,
             storage,
             mut key_ranges,
@@ -70,13 +96,15 @@ impl<S: Storage, I: ScanExecutorImpl> ScanExecutor<S, I> {
             is_key_only,
             accept_point_range,
             is_scanned_range_aware,
+            load_commit_ts,
         }: ScanExecutorOptions<S, I>,
     ) -> Result<Self> {
-        tidb_query_datatype::codec::table::check_table_ranges(&key_ranges)?;
+        tidb_query_datatype::codec::table::check_table_ranges::<F>(&key_ranges)?;
         if is_backward {
             key_ranges.reverse();
         }
         Ok(Self {
+            executor_name,
             imp,
             scanner: RangesScanner::new(RangesScannerOptions {
                 storage,
@@ -87,27 +115,58 @@ impl<S: Storage, I: ScanExecutorImpl> ScanExecutor<S, I> {
                 scan_backward_in_range: is_backward,
                 is_key_only,
                 is_scanned_range_aware,
+                load_commit_ts,
             }),
             is_ended: false,
+            row_sampler: None,
         })
+    }
+
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.row_sampler = Some(RowSampler {
+            keep_rate,
+            rng: StdRng::from_entropy(),
+        });
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
     ///
-    /// The columns are ensured to be regular even if there are errors during the process.
-    fn fill_column_vec(
+    /// The columns are ensured to be regular even if there are errors during
+    /// the process.
+    async fn fill_column_vec(
         &mut self,
         scan_rows: usize,
         columns: &mut LazyBatchColumnVec,
     ) -> Result<bool> {
         assert!(scan_rows > 0);
 
-        for _ in 0..scan_rows {
-            let some_row = self.scanner.next()?;
-            if let Some((key, value)) = some_row {
+        let mut scanned_kv_bytes: u64 = 0;
+        for i in 0..scan_rows {
+            let some_row = match self.scanner.next_opt(i == scan_rows - 1).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // Persist partial work already done in this batch before propagating errors.
+                    if scanned_kv_bytes > 0 {
+                        record_executor_work(self.executor_name, scanned_kv_bytes);
+                    }
+                    return Err(e.into());
+                }
+            };
+            if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
 
-                if let Err(e) = self.imp.process_kv_pair(&key, &value, columns) {
+                let (key, value) = row.kv();
+                scanned_kv_bytes =
+                    scanned_kv_bytes.saturating_add((key.len() + value.len()) as u64);
+                if let Some(sampler) = &mut self.row_sampler {
+                    if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
+                        continue;
+                    }
+                }
+                if let Err(e) = self
+                    .imp
+                    .process_kv_pair(key, value, columns, row.commit_ts())
+                {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
                     // first several columns have N rows while the rest have N-1 rows. Since we do
@@ -115,21 +174,31 @@ impl<S: Storage, I: ScanExecutorImpl> ScanExecutor<S, I> {
                     // further cause future executors to panic. So let's truncate these columns to
                     // make they all have N-1 rows in that case.
                     columns.truncate_into_equal_length();
+                    if scanned_kv_bytes > 0 {
+                        record_executor_work(self.executor_name, scanned_kv_bytes);
+                    }
                     return Err(e);
                 }
             } else {
                 // Drained
+                if scanned_kv_bytes > 0 {
+                    record_executor_work(self.executor_name, scanned_kv_bytes);
+                }
                 return Ok(true);
             }
         }
 
+        if scanned_kv_bytes > 0 {
+            record_executor_work(self.executor_name, scanned_kv_bytes);
+        }
         // Not drained
         Ok(false)
     }
 }
 
 /// Extracts `FieldType` from `ColumnInfo`.
-// TODO: Embed FieldType in ColumnInfo directly in Cop DAG v2 to remove this function.
+// TODO: Embed FieldType in ColumnInfo directly in Cop DAG v2 to remove this
+// function.
 pub fn field_type_from_column_info(ci: &ColumnInfo) -> FieldType {
     let mut field_type = FieldType::default();
     field_type.set_tp(ci.get_tp());
@@ -144,8 +213,6 @@ pub fn field_type_from_column_info(ci: &ColumnInfo) -> FieldType {
 
 /// Checks whether the given columns info are supported.
 pub fn check_columns_info_supported(columns_info: &[ColumnInfo]) -> Result<()> {
-    use std::convert::TryFrom;
-
     use tidb_query_datatype::{EvalType, FieldTypeAccessor};
 
     for column in columns_info {
@@ -156,7 +223,8 @@ pub fn check_columns_info_supported(columns_info: &[ColumnInfo]) -> Result<()> {
     Ok(())
 }
 
-impl<S: Storage, I: ScanExecutorImpl> BatchExecutor for ScanExecutor<S, I> {
+#[async_trait]
+impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecutor<S, I, F> {
     type StorageStats = S::Statistics;
 
     #[inline]
@@ -165,25 +233,50 @@ impl<S: Storage, I: ScanExecutorImpl> BatchExecutor for ScanExecutor<S, I> {
     }
 
     #[inline]
-    fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        Err(other_err!(
+            "The intermediate schema is not found until root executor, index: {}",
+            index
+        ))
+    }
+
+    #[inline]
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        _results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        // Do nothing.
+        Ok(())
+    }
+
+    #[inline]
+    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
 
         let mut logical_columns = self.imp.build_column_vec(scan_rows);
-        let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns);
+        let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns).await;
 
         logical_columns.assert_columns_equal_length();
-        let logical_rows = (0..logical_columns.rows_len()).collect();
+        let logical_rows_len = logical_columns.rows_len();
+        let logical_rows = (0..logical_rows_len).collect();
 
         // TODO
-        // If `is_drained.is_err()`, it means that there is an error after *successfully* retrieving
-        // these rows. After that, if we only consumes some of the rows (TopN / Limit), we should
-        // ignore this error.
+        // If `is_drained.is_err()`, it means that there is an error after
+        // *successfully* retrieving these rows. After that, if we only consumes
+        // some of the rows (TopN / Limit), we should ignore this error.
 
-        match &is_drained {
+        let is_drained = match is_drained {
             // Note: `self.is_ended` is only used for assertion purpose.
-            Err(_) | Ok(true) => self.is_ended = true,
-            Ok(false) => {}
+            Err(e) => {
+                self.is_ended = true;
+                Err(e)
+            }
+            Ok(true) => {
+                self.is_ended = true;
+                Ok(BatchExecIsDrain::Drain)
+            }
+            Ok(false) => Ok(BatchExecIsDrain::Remain),
         };
 
         BatchExecuteResult {
@@ -198,6 +291,16 @@ impl<S: Storage, I: ScanExecutorImpl> BatchExecutor for ScanExecutor<S, I> {
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.scanner
             .collect_scanned_rows_per_range(&mut dest.scanned_rows_per_range);
+    }
+
+    #[inline]
+    fn peek_scanned_rows_sum(&self) -> usize {
+        self.scanner.peek_scanned_rows_sum()
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.scanner.peek_scanned_bytes_sum()
     }
 
     #[inline]

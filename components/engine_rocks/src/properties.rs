@@ -5,20 +5,26 @@ use std::{
     collections::HashMap,
     io::Read,
     ops::{Deref, DerefMut},
-    u64,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use engine_traits::{MvccProperties, Range};
+use api_version::{ApiV2, KeyMode, KvFormat};
+use engine_traits::{MvccProperties, Range, RangeStats, raw_ttl::ttl_current_ts};
+use lazy_static::lazy_static;
 use rocksdb::{
     DBEntryType, TablePropertiesCollector, TablePropertiesCollectorFactory, TitanBlobIndex,
     UserCollectedProperties,
 };
 use tikv_util::{
     codec::{
-        number::{self, NumberEncoder},
         Error, Result,
+        number::{self, NumberEncoder},
     },
     info,
+    smoother::Smoother,
 };
 use txn_types::{Key, Write, WriteType};
 
@@ -33,11 +39,35 @@ const PROP_RANGE_INDEX: &str = "tikv.range_index";
 pub const DEFAULT_PROP_SIZE_INDEX_DISTANCE: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_PROP_KEYS_INDEX_DISTANCE: u64 = 40 * 1024;
 
-fn get_entry_size(value: &[u8], entry_type: DBEntryType) -> std::result::Result<u64, ()> {
+/// Caps the compaction factor to avoid unrealistic estimates.
+pub const TITAN_MAX_COMPACTION_FACTOR: f64 = 5000.0;
+const FIVE_MINS_IN_SECONDS: u64 = 5 * 60;
+
+lazy_static! {
+    // A global smoother used to estimate the Titan blob compression factor over
+    // the last 5 minutes. The window size is 30, roughly matching the number of
+    // data points collected in 5 minutes assuming one data point every 10 secs.
+    pub static ref TITAN_COMPRESSION_FACTOR_SMOOTHER: Mutex<Smoother<f64, 30, FIVE_MINS_IN_SECONDS, 0>> =
+        Mutex::new(Smoother::<f64, 30, FIVE_MINS_IN_SECONDS, 0>::default());
+    pub static ref TITAN_COMPRESSION_FACTOR: AtomicU64 = AtomicU64::new(f64::to_bits(1.0));
+    pub static ref TITAN_MAX_BLOB_SIZE_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+}
+
+fn get_entry_size(
+    value: &[u8],
+    entry_type: DBEntryType,
+    titan_compression_factor: f64,
+    titan_max_blob_size: u64,
+) -> std::result::Result<u64, ()> {
     match entry_type {
         DBEntryType::Put => Ok(value.len() as u64),
         DBEntryType::BlobIndex => match TitanBlobIndex::decode(value) {
-            Ok(index) => Ok(index.blob_size + value.len() as u64),
+            Ok(index) => {
+                // Estimate the raw blob size using the Titan compression factor.
+                let estimation = (index.blob_size as f64 * titan_compression_factor) as u64;
+                let blob_raw_size = estimation.min(titan_max_blob_size).max(index.blob_size);
+                Ok(blob_raw_size + value.len() as u64)
+            }
             Err(_) => Err(()),
         },
         _ => Err(()),
@@ -121,19 +151,13 @@ impl DecodeProperties for UserProperties {
 // type until the engine abstraction situation is straightened out.
 pub struct UserCollectedPropertiesDecoder<'a>(pub &'a UserCollectedProperties);
 
-impl<'a> DecodeProperties for UserCollectedPropertiesDecoder<'a> {
+impl DecodeProperties for UserCollectedPropertiesDecoder<'_> {
     fn decode(&self, k: &str) -> Result<&[u8]> {
         match self.0.get(k.as_bytes()) {
             Some(v) => Ok(v),
             None => Err(Error::KeyNotFound),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub enum RangeOffsetKind {
-    Size,
-    Keys,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -149,10 +173,7 @@ pub struct RangeProperties {
 
 impl RangeProperties {
     pub fn get(&self, key: &[u8]) -> &RangeOffsets {
-        let idx = self
-            .offsets
-            .binary_search_by_key(&key, |&(ref k, _)| k)
-            .unwrap();
+        let idx = self.offsets.binary_search_by_key(&key, |(k, _)| k).unwrap();
         &self.offsets[idx].1
     }
 
@@ -210,11 +231,11 @@ impl RangeProperties {
         if start == end {
             return (0, 0);
         }
-        let start_offset = match self.offsets.binary_search_by_key(&start, |&(ref k, _)| k) {
+        let start_offset = match self.offsets.binary_search_by_key(&start, |(k, _)| k) {
             Ok(idx) => Some(idx),
             Err(next_idx) => next_idx.checked_sub(1),
         };
-        let end_offset = match self.offsets.binary_search_by_key(&end, |&(ref k, _)| k) {
+        let end_offset = match self.offsets.binary_search_by_key(&end, |(k, _)| k) {
             Ok(idx) => Some(idx),
             Err(next_idx) => next_idx.checked_sub(1),
         };
@@ -230,10 +251,7 @@ impl RangeProperties {
         start_key: &[u8],
         end_key: &[u8],
     ) -> Vec<(Vec<u8>, RangeOffsets)> {
-        let start_offset = match self
-            .offsets
-            .binary_search_by_key(&start_key, |&(ref k, _)| k)
-        {
+        let start_offset = match self.offsets.binary_search_by_key(&start_key, |(k, _)| k) {
             Ok(idx) => {
                 if idx == self.offsets.len() - 1 {
                     return vec![];
@@ -244,7 +262,7 @@ impl RangeProperties {
             Err(next_idx) => next_idx,
         };
 
-        let end_offset = match self.offsets.binary_search_by_key(&end_key, |&(ref k, _)| k) {
+        let end_offset = match self.offsets.binary_search_by_key(&end_key, |(k, _)| k) {
             Ok(idx) => {
                 if idx == 0 {
                     return vec![];
@@ -298,6 +316,9 @@ pub struct RangePropertiesCollector {
     cur_offsets: RangeOffsets,
     prop_size_index_distance: u64,
     prop_keys_index_distance: u64,
+    titan_compression_factor: f64,
+    titan_max_blob_size: u64,
+    should_reload_titan_stats: bool,
 }
 
 impl Default for RangePropertiesCollector {
@@ -309,6 +330,9 @@ impl Default for RangePropertiesCollector {
             cur_offsets: RangeOffsets::default(),
             prop_size_index_distance: DEFAULT_PROP_SIZE_INDEX_DISTANCE,
             prop_keys_index_distance: DEFAULT_PROP_KEYS_INDEX_DISTANCE,
+            titan_compression_factor: 1.0,
+            titan_max_blob_size: u64::MAX,
+            should_reload_titan_stats: true,
         }
     }
 }
@@ -338,8 +362,20 @@ impl RangePropertiesCollector {
 
 impl TablePropertiesCollector for RangePropertiesCollector {
     fn add(&mut self, key: &[u8], value: &[u8], entry_type: DBEntryType, _: u64, _: u64) {
+        if self.should_reload_titan_stats {
+            self.titan_compression_factor =
+                f64::from_bits(TITAN_COMPRESSION_FACTOR.load(Ordering::Relaxed))
+                    .clamp(1.0, TITAN_MAX_COMPACTION_FACTOR);
+            self.titan_max_blob_size = TITAN_MAX_BLOB_SIZE_SEEN.load(Ordering::Relaxed);
+            self.should_reload_titan_stats = false;
+        }
         // size
-        let size = match get_entry_size(value, entry_type) {
+        let size = match get_entry_size(
+            value,
+            entry_type,
+            self.titan_compression_factor,
+            self.titan_max_blob_size,
+        ) {
             Ok(entry_size) => key.len() as u64 + entry_size,
             Err(_) => return,
         };
@@ -358,6 +394,7 @@ impl TablePropertiesCollector for RangePropertiesCollector {
     }
 
     fn finish(&mut self) -> HashMap<Vec<u8>, Vec<u8>> {
+        self.should_reload_titan_stats = true;
         if self.size_in_last_range() > 0 || self.keys_in_last_range() > 0 {
             let key = self.last_key.clone();
             self.insert_new_point(key);
@@ -386,7 +423,8 @@ impl TablePropertiesCollectorFactory<RangePropertiesCollector> for RangeProperti
     }
 }
 
-/// Can only be used for write CF.
+/// Can be used for write CF in TiDB & TxnKV scenario, or be used for default CF
+/// in RawKV scenario.
 pub struct MvccPropertiesCollector {
     props: MvccProperties,
     last_row: Vec<u8>,
@@ -394,10 +432,12 @@ pub struct MvccPropertiesCollector {
     row_versions: u64,
     cur_index_handle: IndexHandle,
     row_index_handles: IndexHandles,
+    key_mode: KeyMode, // Use KeyMode::Txn for both TiDB & TxnKV, KeyMode::Raw for RawKV.
+    current_ts: u64,
 }
 
 impl MvccPropertiesCollector {
-    fn new() -> MvccPropertiesCollector {
+    fn new(key_mode: KeyMode) -> MvccPropertiesCollector {
         MvccPropertiesCollector {
             props: MvccProperties::new(),
             last_row: Vec::new(),
@@ -405,6 +445,8 @@ impl MvccPropertiesCollector {
             row_versions: 0,
             cur_index_handle: IndexHandle::default(),
             row_index_handles: IndexHandles::new(),
+            key_mode,
+            current_ts: ttl_current_ts(),
         }
     }
 }
@@ -414,7 +456,10 @@ impl TablePropertiesCollector for MvccPropertiesCollector {
         // TsFilter filters sst based on max_ts and min_ts during iterating.
         // To prevent seeing outdated (GC) records, we should consider
         // RocksDB delete entry type.
-        if entry_type != DBEntryType::Put && entry_type != DBEntryType::Delete {
+        if entry_type != DBEntryType::Put
+            && entry_type != DBEntryType::Delete
+            && entry_type != DBEntryType::BlobIndex
+        {
             return;
         }
 
@@ -447,23 +492,67 @@ impl TablePropertiesCollector for MvccPropertiesCollector {
             self.last_row.extend(k);
         } else {
             self.row_versions += 1;
+            self.props.oldest_stale_version_ts = cmp::min(self.props.oldest_stale_version_ts, ts);
+            self.props.newest_stale_version_ts = cmp::max(self.props.newest_stale_version_ts, ts);
         }
         if self.row_versions > self.props.max_row_versions {
             self.props.max_row_versions = self.row_versions;
         }
 
-        let write_type = match Write::parse_type(value) {
-            Ok(v) => v,
-            Err(_) => {
-                self.num_errors += 1;
-                return;
-            }
-        };
+        if entry_type != DBEntryType::BlobIndex {
+            if self.key_mode == KeyMode::Raw {
+                let decode_raw_value = ApiV2::decode_raw_value(value);
+                match decode_raw_value {
+                    Ok(raw_value) => {
+                        if raw_value.is_valid(self.current_ts) {
+                            self.props.num_puts += 1;
+                        } else {
+                            self.props.num_deletes += 1;
+                        }
+                        if let Some(expire_ts) = raw_value.expire_ts {
+                            self.props.ttl.add(expire_ts);
+                        }
+                    }
+                    Err(_) => {
+                        self.num_errors += 1;
+                    }
+                }
+            } else {
+                let write_type = match Write::parse_type(value) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.num_errors += 1;
+                        return;
+                    }
+                };
 
-        match write_type {
-            WriteType::Put => self.props.num_puts += 1,
-            WriteType::Delete => self.props.num_deletes += 1,
-            _ => {}
+                match write_type {
+                    WriteType::Put => {
+                        self.props.num_puts += 1;
+                        if Write::has_short_value(value)
+                            .is_ok_and(|has_short_value| !has_short_value)
+                        {
+                            self.props.num_default_puts += 1;
+                            if self.row_versions > 1 {
+                                self.props.num_stale_default_puts += 1;
+                            }
+                        }
+                    }
+                    WriteType::Delete => {
+                        self.props.num_deletes += 1;
+                        if self.row_versions > 1 {
+                            self.props.num_stale_deletes += 1;
+                        }
+                        self.props.oldest_delete_ts = cmp::min(self.props.oldest_delete_ts, ts);
+                        self.props.newest_delete_ts = cmp::max(self.props.newest_delete_ts, ts);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            // NOTE: if titan is enabled, the entry will always be treated as PUT.
+            // Be careful if you try to enable Titan on CF_WRITE.
+            self.props.num_puts += 1;
         }
 
         // Add new row.
@@ -493,22 +582,33 @@ impl TablePropertiesCollector for MvccPropertiesCollector {
     }
 }
 
-/// Can only be used for write CF.
+/// Can be used for write CF of TiDB/TxnKV, default CF of RawKV.
 #[derive(Default)]
 pub struct MvccPropertiesCollectorFactory {}
 
 impl TablePropertiesCollectorFactory<MvccPropertiesCollector> for MvccPropertiesCollectorFactory {
     fn create_table_properties_collector(&mut self, _: u32) -> MvccPropertiesCollector {
-        MvccPropertiesCollector::new()
+        MvccPropertiesCollector::new(KeyMode::Txn)
     }
 }
 
-pub fn get_range_entries_and_versions(
+#[derive(Default)]
+pub struct RawMvccPropertiesCollectorFactory {}
+
+impl TablePropertiesCollectorFactory<MvccPropertiesCollector>
+    for RawMvccPropertiesCollectorFactory
+{
+    fn create_table_properties_collector(&mut self, _: u32) -> MvccPropertiesCollector {
+        MvccPropertiesCollector::new(KeyMode::Raw)
+    }
+}
+
+pub fn get_range_stats(
     engine: &crate::RocksEngine,
     cf: &str,
     start: &[u8],
     end: &[u8],
-) -> Option<(u64, u64)> {
+) -> Option<RangeStats> {
     let range = Range::new(start, end);
     let collection = match engine.get_properties_of_tables_in_range(cf, &[range]) {
         Ok(v) => v,
@@ -530,15 +630,18 @@ pub fn get_range_entries_and_versions(
         num_entries += v.num_entries();
         props.add(&mvcc);
     }
-
-    Some((num_entries, props.num_versions))
+    Some(RangeStats {
+        num_entries,
+        num_versions: props.num_versions,
+        num_rows: props.num_rows,
+        num_deletes: props.num_deletes,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use engine_traits::{CF_WRITE, LARGE_CFS};
+    use api_version::RawValue;
+    use engine_traits::{CF_WRITE, LARGE_CFS, MiscExt, SyncMutable};
     use rand::Rng;
     use tempfile::Builder;
     use test::Bencher;
@@ -546,9 +649,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        compat::Compat,
-        raw::{ColumnFamilyOptions, DBEntryType, DBOptions, TablePropertiesCollector, Writable},
-        raw_util::CFOptions,
+        RocksCfOptions, RocksDbOptions,
+        raw::{DBEntryType, TablePropertiesCollector},
     };
 
     #[allow(clippy::many_single_char_names)]
@@ -566,15 +668,18 @@ mod tests {
             ("g", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2, 1),
             ("h", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 8, 1),
             ("i", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 4, 1),
-            // handle "i": size(size = DISTANCE / 8 * 9 + 4, offset = DISTANCE / 8 * 17 + 9),keys(4,5)
+            // handle "i": size(size = DISTANCE / 8 * 9 + 4, offset = DISTANCE / 8 * 17 +
+            // 9),keys(4,5)
             ("j", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2, 1),
             ("k", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2, 1),
             // handle "k": size(size = DISTANCE + 2, offset = DISTANCE / 8 * 25 + 11),keys(2,11)
             ("l", 0, DEFAULT_PROP_KEYS_INDEX_DISTANCE / 2),
             ("m", 0, DEFAULT_PROP_KEYS_INDEX_DISTANCE / 2),
-            //handle "m": keys = DEFAULT_PROP_KEYS_INDEX_DISTANCE,offset = 11+DEFAULT_PROP_KEYS_INDEX_DISTANCE
+            // handle "m": keys = DEFAULT_PROP_KEYS_INDEX_DISTANCE,offset =
+            // 11+DEFAULT_PROP_KEYS_INDEX_DISTANCE
             ("n", 1, DEFAULT_PROP_KEYS_INDEX_DISTANCE),
-            //handle "n": keys = DEFAULT_PROP_KEYS_INDEX_DISTANCE, offset = 11+2*DEFAULT_PROP_KEYS_INDEX_DISTANCE
+            // handle "n": keys = DEFAULT_PROP_KEYS_INDEX_DISTANCE, offset =
+            // 11+2*DEFAULT_PROP_KEYS_INDEX_DISTANCE
             ("o", 1, 1),
             // handle　"o": keys = 1, offset = 12 + 2*DEFAULT_PROP_KEYS_INDEX_DISTANCE
         ];
@@ -665,7 +770,8 @@ mod tests {
             ("g", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2),
             ("h", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 8),
             ("i", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 4),
-            // handle "i": size(size = DISTANCE / 8 * 9 + 4, offset = DISTANCE / 8 * 17 + 9),keys(4,5)
+            // handle "i": size(size = DISTANCE / 8 * 9 + 4, offset = DISTANCE / 8 * 17 +
+            // 9),keys(4,5)
             ("j", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2),
             ("k", DEFAULT_PROP_SIZE_INDEX_DISTANCE / 2),
             // handle "k": size(size = DISTANCE + 2, offset = DISTANCE / 8 * 25 + 11),keys(2,11)
@@ -714,18 +820,15 @@ mod tests {
             .tempdir()
             .unwrap();
         let path_str = path.path().to_str().unwrap();
-        let db_opts = DBOptions::new();
-        let mut cf_opts = ColumnFamilyOptions::new();
+        let db_opts = RocksDbOptions::default();
+        let mut cf_opts = RocksCfOptions::default();
         cf_opts.set_level_zero_file_num_compaction_trigger(10);
         cf_opts.add_table_properties_collector_factory(
             "tikv.mvcc-properties-collector",
             MvccPropertiesCollectorFactory::default(),
         );
-        let cfs_opts = LARGE_CFS
-            .iter()
-            .map(|cf| CFOptions::new(cf, cf_opts.clone()))
-            .collect();
-        let db = Arc::new(crate::raw_util::new_engine_opt(path_str, db_opts, cfs_opts).unwrap());
+        let cfs_opts = LARGE_CFS.iter().map(|cf| (*cf, cf_opts.clone())).collect();
+        let db = crate::util::new_engine_opt(path_str, db_opts, cfs_opts).unwrap();
 
         let cases = ["a", "b", "c"];
         for &key in &cases {
@@ -734,24 +837,22 @@ mod tests {
                     .append_ts(2.into())
                     .as_encoded(),
             );
-            let write_cf = db.cf_handle(CF_WRITE).unwrap();
-            db.put_cf(write_cf, &k1, b"v1").unwrap();
-            db.delete_cf(write_cf, &k1).unwrap();
+            db.put_cf(CF_WRITE, &k1, b"v1").unwrap();
+            db.delete_cf(CF_WRITE, &k1).unwrap();
             let key = keys::data_key(
                 Key::from_raw(key.as_bytes())
                     .append_ts(3.into())
                     .as_encoded(),
             );
-            db.put_cf(write_cf, &key, b"v2").unwrap();
-            db.flush_cf(write_cf, true).unwrap();
+            db.put_cf(CF_WRITE, &key, b"v2").unwrap();
+            db.flush_cf(CF_WRITE, true).unwrap();
         }
 
         let start_keys = keys::data_key(&[]);
         let end_keys = keys::data_end_key(&[]);
-        let (entries, versions) =
-            get_range_entries_and_versions(db.c(), CF_WRITE, &start_keys, &end_keys).unwrap();
-        assert_eq!(entries, (cases.len() * 2) as u64);
-        assert_eq!(versions, cases.len() as u64);
+        let range_stats = get_range_stats(&db, CF_WRITE, &start_keys, &end_keys).unwrap();
+        assert_eq!(range_stats.num_entries, (cases.len() * 2) as u64);
+        assert_eq!(range_stats.num_versions, cases.len() as u64);
     }
 
     #[test]
@@ -767,7 +868,7 @@ mod tests {
             ("ef", 6, WriteType::Put, DBEntryType::Delete),
             ("gh", 7, WriteType::Delete, DBEntryType::Put),
         ];
-        let mut collector = MvccPropertiesCollector::new();
+        let mut collector = MvccPropertiesCollector::new(KeyMode::Txn);
         for &(key, ts, write_type, entry_type) in &cases {
             let ts = ts.into();
             let k = Key::from_raw(key.as_bytes()).append_ts(ts);
@@ -782,8 +883,107 @@ mod tests {
         assert_eq!(props.max_ts, 7.into());
         assert_eq!(props.num_rows, 4);
         assert_eq!(props.num_puts, 4);
+        assert_eq!(props.num_default_puts, 4);
+        assert_eq!(props.num_stale_default_puts, 2);
+        assert_eq!(props.num_stale_deletes, 1);
         assert_eq!(props.num_versions, 7);
         assert_eq!(props.max_row_versions, 3);
+    }
+
+    fn collect_txn_mvcc_properties(
+        cases: &[(&str, u64, WriteType, Option<&[u8]>)],
+    ) -> MvccProperties {
+        let mut collector = MvccPropertiesCollector::new(KeyMode::Txn);
+        for &(key, ts, write_type, short_value) in cases {
+            let ts = ts.into();
+            let key = keys::data_key(Key::from_raw(key.as_bytes()).append_ts(ts).as_encoded());
+            let value = Write::new(write_type, ts, short_value.map(ToOwned::to_owned))
+                .as_ref()
+                .to_bytes();
+            collector.add(&key, &value, DBEntryType::Put, 0, 0);
+        }
+        RocksMvccProperties::decode(&UserProperties(collector.finish())).unwrap()
+    }
+
+    #[test]
+    fn test_mvcc_properties_count_stale_delete_once() {
+        let properties = collect_txn_mvcc_properties(&[
+            ("key", 20, WriteType::Delete, None),
+            ("key", 10, WriteType::Delete, None),
+        ]);
+
+        assert_eq!(properties.num_rows, 1);
+        assert_eq!(properties.num_versions, 2);
+        assert_eq!(properties.num_deletes, 2);
+        assert_eq!(properties.num_stale_deletes, 1);
+        assert_eq!(properties.num_default_puts, 0);
+        assert_eq!(properties.num_stale_default_puts, 0);
+    }
+
+    #[test]
+    fn test_mvcc_properties_exclude_short_values_from_default_puts() {
+        let properties = collect_txn_mvcc_properties(&[
+            ("key", 30, WriteType::Put, Some(b"short-new")),
+            ("key", 20, WriteType::Put, None),
+            ("key", 10, WriteType::Put, Some(b"short-old")),
+        ]);
+
+        assert_eq!(properties.num_puts, 3);
+        assert_eq!(properties.num_default_puts, 1);
+        assert_eq!(properties.num_stale_default_puts, 1);
+    }
+
+    #[test]
+    fn test_mvcc_properties_count_large_put_before_delete() {
+        let properties = collect_txn_mvcc_properties(&[
+            ("key", 20, WriteType::Delete, None),
+            ("key", 10, WriteType::Put, None),
+        ]);
+
+        assert_eq!(properties.num_rows, 1);
+        assert_eq!(properties.num_puts, 1);
+        assert_eq!(properties.num_deletes, 1);
+        assert_eq!(properties.num_default_puts, 1);
+        assert_eq!(properties.num_stale_default_puts, 1);
+        assert_eq!(properties.num_stale_deletes, 0);
+    }
+
+    #[test]
+    fn test_mvcc_properties_rawkv_mode() {
+        let test_raws = vec![
+            (b"r\0a", 1, false, u64::MAX),
+            (b"r\0a", 5, false, u64::MAX),
+            (b"r\0a", 7, false, u64::MAX),
+            (b"r\0b", 1, false, u64::MAX),
+            (b"r\0b", 1, true, u64::MAX),
+            (b"r\0c", 1, true, 10),
+            (b"r\0d", 1, true, 10),
+        ];
+
+        let mut collector = MvccPropertiesCollector::new(KeyMode::Raw);
+        for &(key, ts, is_delete, expire_ts) in &test_raws {
+            let encode_key = ApiV2::encode_raw_key(key, Some(ts.into()));
+            let k = keys::data_key(encode_key.as_encoded());
+            let v = ApiV2::encode_raw_value(RawValue {
+                user_value: &[0; 10][..],
+                expire_ts: Some(expire_ts),
+                is_delete,
+            });
+            collector.add(&k, &v, DBEntryType::Put, 0, 0);
+        }
+
+        let result = UserProperties(collector.finish());
+
+        let props = RocksMvccProperties::decode(&result).unwrap();
+        assert_eq!(props.min_ts, 1.into());
+        assert_eq!(props.max_ts, 7.into());
+        assert_eq!(props.num_rows, 4);
+        assert_eq!(props.num_deletes, 3);
+        assert_eq!(props.num_puts, 4);
+        assert_eq!(props.num_versions, 7);
+        assert_eq!(props.max_row_versions, 3);
+        assert_eq!(props.ttl.max_expire_ts, Some(u64::MAX));
+        assert_eq!(props.ttl.min_expire_ts, Some(10));
     }
 
     #[bench]
@@ -799,11 +999,42 @@ mod tests {
             entries.push((k, w.as_ref().to_bytes()));
         }
 
-        let mut collector = MvccPropertiesCollector::new();
+        let mut collector = MvccPropertiesCollector::new(KeyMode::Txn);
         b.iter(|| {
-            for &(ref k, ref v) in &entries {
+            for (k, v) in &entries {
                 collector.add(k, v, DBEntryType::Put, 0, 0);
             }
         });
+    }
+
+    fn encode_blob_index(blob_size: u64) -> Vec<u8> {
+        let mut index = TitanBlobIndex::default();
+        index.blob_size = blob_size;
+        index.encode()
+    }
+
+    #[test]
+    fn test_get_entry_size() {
+        let blob_size = 10;
+        let val = encode_blob_index(blob_size);
+        let test_cases = [
+            (1.0, 1000, blob_size),
+            (100.0, 1000, blob_size * 100),
+            (200.0, u64::MAX, blob_size * 200),
+            // Estimation clamped by max blob size seen.
+            (100.0, 500, 500),
+            // No regress if stats are 0 or default values.
+            (0.0, 0, blob_size),
+            (0.0, 100, blob_size),
+            (100.0, 0, blob_size),
+            (1.0, u64::MAX, blob_size),
+            (0.0, u64::MAX, blob_size),
+        ];
+
+        for (factor, max_blob_size_seen, expect_size) in test_cases {
+            let entry_size =
+                get_entry_size(&val, DBEntryType::BlobIndex, factor, max_blob_size_seen).unwrap();
+            assert_eq!(entry_size, expect_size + val.len() as u64);
+        }
     }
 }

@@ -1,6 +1,13 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{
+        Arc, mpsc,
+        mpsc::{RecvTimeoutError, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
 
 use grpcio::{ChannelBuilder, Environment};
 use kvproto::{
@@ -9,7 +16,7 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use test_raftstore::*;
-use tikv_util::{config::ReadableDuration, HandyRwLock};
+use tikv_util::{HandyRwLock, config::ReadableDuration};
 
 fn deadlock(client: &TikvClient, ctx: Context, key1: &[u8], ts: u64) -> bool {
     let key1 = key1.to_vec();
@@ -20,8 +27,8 @@ fn deadlock(client: &TikvClient, ctx: Context, key1: &[u8], ts: u64) -> bool {
 
     let (client_clone, mut ctx_clone, key1_clone) = (client.clone(), ctx.clone(), key1.clone());
     let handle = thread::spawn(move || {
-        // `resource_group_tag` is set to check if the wait chain reported by the deadlock error
-        // carries the correct information.
+        // `resource_group_tag` is set to check if the wait chain reported by the
+        // deadlock error carries the correct information.
         ctx_clone.set_resource_group_tag(b"tag1".to_vec());
         let resp = kv_pessimistic_lock(
             &client_clone,
@@ -42,8 +49,9 @@ fn deadlock(client: &TikvClient, ctx: Context, key1: &[u8], ts: u64) -> bool {
     handle.join().unwrap();
 
     // Clean up
-    must_kv_pessimistic_rollback(client, ctx.clone(), key1.clone(), ts);
-    must_kv_pessimistic_rollback(client, ctx, key2.clone(), ts + 1);
+
+    must_kv_pessimistic_rollback(client, ctx.clone(), key1.clone(), ts, ts);
+    must_kv_pessimistic_rollback(client, ctx, key2.clone(), ts + 1, ts + 1);
 
     assert_eq!(resp.errors.len(), 1);
     if resp.errors[0].has_deadlock() {
@@ -58,6 +66,97 @@ fn deadlock(client: &TikvClient, ctx: Context, key1: &[u8], ts: u64) -> bool {
         assert_eq!(wait_chain[1].get_resource_group_tag(), b"tag2");
     }
     resp.errors[0].has_deadlock()
+}
+
+fn kv_shared_pessimistic_lock(
+    client: &TikvClient,
+    ctx: Context,
+    keys: Vec<Vec<u8>>,
+    ts: u64,
+    for_update_ts: u64,
+) -> PessimisticLockResponse {
+    let mut req = PessimisticLockRequest::default();
+    req.set_context(ctx);
+    let primary = keys[0].clone();
+    let mut mutations = vec![];
+    for key in keys {
+        let mut mutation = Mutation::default();
+        mutation.set_op(Op::SharedPessimisticLock);
+        mutation.set_key(key);
+        mutations.push(mutation);
+    }
+    req.set_mutations(mutations.into());
+    req.primary_lock = primary;
+    req.start_version = ts;
+    req.for_update_ts = for_update_ts;
+    req.lock_ttl = 20;
+    req.is_first_lock = false;
+    req.return_values = false;
+    client.kv_pessimistic_lock(&req).unwrap()
+}
+
+fn must_kv_shared_pessimistic_lock(client: &TikvClient, ctx: Context, key: Vec<u8>, ts: u64) {
+    let resp = kv_shared_pessimistic_lock(client, ctx.clone(), vec![key], ts, ts);
+    assert!(
+        !resp.has_region_error(),
+        "{:?}, ctx:{:?}",
+        resp.get_region_error(),
+        ctx
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.get_errors());
+}
+
+fn force_shared_lock_shrink_only(client: &TikvClient, ctx: Context, key: Vec<u8>, ts: u64) {
+    let mut req = PessimisticLockRequest::default();
+    req.set_context(ctx);
+    let mut mutation = Mutation::default();
+    mutation.set_op(Op::PessimisticLock);
+    mutation.set_key(key.clone());
+    req.set_mutations(vec![mutation].into());
+    req.primary_lock = key;
+    req.start_version = ts;
+    req.for_update_ts = ts;
+    req.lock_ttl = 20;
+    req.is_first_lock = false;
+    req.wait_timeout = -1;
+    let resp = client.kv_pessimistic_lock(&req).unwrap();
+    assert!(resp.region_error.is_none());
+    assert_eq!(resp.errors.len(), 1);
+    assert!(resp.errors[0].has_locked(), "{:?}", resp.errors[0]);
+}
+
+fn async_pessimistic_lock_resumable(
+    client: Arc<TikvClient>,
+    ctx: Context,
+    key: &[u8],
+    ts: u64,
+) -> mpsc::Receiver<PessimisticLockResponse> {
+    async_pessimistic_lock_resumable_timeout(client, ctx, key, ts, 1000)
+}
+
+fn async_pessimistic_lock_resumable_timeout(
+    client: Arc<TikvClient>,
+    ctx: Context,
+    key: &[u8],
+    ts: u64,
+    wait_timeout_ms: i64,
+) -> mpsc::Receiver<PessimisticLockResponse> {
+    let (tx, rx) = mpsc::channel();
+    let key = vec![key.to_vec()];
+    thread::spawn(move || {
+        let resp = kv_pessimistic_lock_resumable(
+            &client,
+            ctx,
+            key,
+            ts,
+            ts,
+            Some(wait_timeout_ms),
+            false,
+            false,
+        );
+        tx.send(resp).unwrap();
+    });
+    rx
 }
 
 fn build_leader_client(cluster: &mut Cluster<ServerCluster>, key: &[u8]) -> (TikvClient, Context) {
@@ -80,8 +179,8 @@ fn build_leader_client(cluster: &mut Cluster<ServerCluster>, key: &[u8]) -> (Tik
 
 /// Creates a deadlock on the store containing key.
 fn must_detect_deadlock(cluster: &mut Cluster<ServerCluster>, key: &[u8], ts: u64) {
-    // Sometimes, deadlocks can't be detected at once due to leader change, but it will be
-    // detected.
+    // Sometimes, deadlocks can't be detected at once due to leader change, but it
+    // will be detected.
     for _ in 0..5 {
         let (client, ctx) = build_leader_client(cluster, key);
         if deadlock(&client, ctx, key, ts) {
@@ -118,8 +217,8 @@ fn must_transfer_leader(cluster: &mut Cluster<ServerCluster>, region_key: &[u8],
 
 /// Transfers the region containing region_key from source store to target peer.
 ///
-/// REQUIRE: The source store must be the leader the region and the target store must not have
-/// this region.
+/// REQUIRE: The source store must be the leader the region and the target store
+/// must not have this region.
 fn must_transfer_region(
     cluster: &mut Cluster<ServerCluster>,
     region_key: &[u8],
@@ -168,10 +267,18 @@ fn find_peer_of_store(region: &Region, store_id: u64) -> Peer {
         .clone()
 }
 
-/// Creates a cluster with only one region and store(1) is the leader of the region.
+/// Creates a cluster with only one region and store(1) is the leader of the
+/// region.
 fn new_cluster_for_deadlock_test(count: usize) -> Cluster<ServerCluster> {
+    new_cluster_for_deadlock_test_with_lock_wait_timeout(count, 500)
+}
+
+fn new_cluster_for_deadlock_test_with_lock_wait_timeout(
+    count: usize,
+    wait_timeout_ms: u64,
+) -> Cluster<ServerCluster> {
     let mut cluster = new_server_cluster(0, count);
-    cluster.cfg.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::millis(500);
+    cluster.cfg.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::millis(wait_timeout_ms);
     cluster.cfg.pessimistic_txn.pipelined = false;
     let pd_client = Arc::clone(&cluster.pd_client);
     // Disable default max peer count check.
@@ -229,8 +336,8 @@ fn test_detect_deadlock_when_split_region() {
 #[test]
 fn test_detect_deadlock_when_transfer_region() {
     let mut cluster = new_cluster_for_deadlock_test(4);
-    // Transfer the leader region to store(4) and the leader of deadlock detector should be
-    // also transfered.
+    // Transfer the leader region to store(4) and the leader of deadlock detector
+    // should be also transferred.
     must_transfer_region(&mut cluster, b"k", 1, 4, 4);
     deadlock_detector_leader_must_be(&mut cluster, 4);
     must_detect_deadlock(&mut cluster, b"k", 10);
@@ -242,8 +349,8 @@ fn test_detect_deadlock_when_transfer_region() {
     must_detect_deadlock(&mut cluster, b"k", 10);
     must_detect_deadlock(&mut cluster, b"k1", 10);
 
-    // Transfer the new region back to store(4) which will send a role change message with empty
-    // key range. It shouldn't affect deadlock detector.
+    // Transfer the new region back to store(4) which will send a role change
+    // message with empty key range. It shouldn't affect deadlock detector.
     must_transfer_region(&mut cluster, b"k1", 1, 4, 6);
     deadlock_detector_leader_must_be(&mut cluster, 4);
     must_detect_deadlock(&mut cluster, b"k", 10);
@@ -280,4 +387,370 @@ fn test_detect_deadlock_when_merge_region() {
         must_detect_deadlock(&mut cluster, b"k", 10);
         must_transfer_leader(&mut cluster, b"", 1);
     }
+}
+
+#[test]
+fn test_detect_deadlock_when_updating_wait_info() {
+    use kvproto::kvrpcpb::PessimisticLockKeyResultType::*;
+    // An owner change no longer Detects the new owner in this wait. The
+    // cycle is visible only after this wait ends and the client retries.
+    // Keep 11→12 alive longer than 12's first wait so the retry is not a race
+    // against 11's key2 timeout.
+    let mut cluster = new_cluster_for_deadlock_test_with_lock_wait_timeout(3, 2000);
+
+    let key1 = b"key1";
+    let key2 = b"key2";
+    let (client, ctx) = build_leader_client(&mut cluster, key1);
+    let client = Arc::new(client);
+
+    fn async_pessimistic_lock(
+        client: Arc<TikvClient>,
+        ctx: Context,
+        key: &[u8],
+        ts: u64,
+        wait_timeout_ms: i64,
+    ) -> mpsc::Receiver<PessimisticLockResponse> {
+        let (tx, rx) = mpsc::channel();
+        let key = vec![key.to_vec()];
+        thread::spawn(move || {
+            let resp = kv_pessimistic_lock_resumable(
+                &client,
+                ctx,
+                key,
+                ts,
+                ts,
+                Some(wait_timeout_ms),
+                false,
+                false,
+            );
+            tx.send(resp).unwrap();
+        });
+        rx
+    }
+
+    // key1: txn 11 and 12 waits for 10
+    // key2: txn 11 waits for 12
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key1.to_vec()],
+        10,
+        10,
+        Some(2000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty());
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key2.to_vec()],
+        12,
+        12,
+        Some(2000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty());
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+    let rx_txn11_k1 = async_pessimistic_lock(client.clone(), ctx.clone(), key1, 11, 2000);
+    let rx_txn12_k1 = async_pessimistic_lock(client.clone(), ctx.clone(), key1, 12, 400);
+    let rx_txn11_k2 = async_pessimistic_lock(client.clone(), ctx.clone(), key2, 11, 2000);
+    // All blocked.
+    assert_eq!(
+        rx_txn11_k1
+            .recv_timeout(Duration::from_millis(50))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+    assert_eq!(rx_txn12_k1.try_recv().unwrap_err(), TryRecvError::Empty);
+    assert_eq!(rx_txn11_k2.try_recv().unwrap_err(), TryRecvError::Empty);
+
+    // Release lock at ts=10 on key1 so that txn 11 will be granted the lock.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key1.to_vec(), 10, 10);
+    let resp = rx_txn11_k1
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty());
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+    // 12 now waits for 11 on key1, which would form a cycle with 11→12, but
+    // this wait does not register 12→11 on the owner change.
+    let resp = rx_txn12_k1.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(
+        resp.errors[0].has_locked(),
+        "first wait must time out, not deadlock: {:?}",
+        resp.errors[0]
+    );
+    assert!(
+        !resp.errors[0].has_deadlock(),
+        "owner change must not report deadlock on this wait: {:?}",
+        resp.errors[0]
+    );
+    // Retry Detects the current owner and finds 12→11→12.
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key1.to_vec()],
+        12,
+        12,
+        Some(2000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors[0].has_deadlock(), "{:?}", resp.errors[0]);
+    assert_eq!(resp.results[0].get_type(), LockResultFailed);
+    // Check correctness of the wait chain.
+    let wait_chain = resp.errors[0].get_deadlock().get_wait_chain();
+    assert_eq!(wait_chain[0].get_txn(), 11);
+    assert_eq!(wait_chain[0].get_wait_for_txn(), 12);
+    assert_eq!(wait_chain[0].get_key(), key2);
+    assert_eq!(wait_chain[1].get_txn(), 12);
+    assert_eq!(wait_chain[1].get_wait_for_txn(), 11);
+    assert_eq!(wait_chain[1].get_key(), key1);
+
+    // Clean up.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key1.to_vec(), 11, 11);
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key2.to_vec(), 12, 12);
+    let resp = rx_txn11_k2
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty());
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+    must_kv_pessimistic_rollback(&client, ctx, key2.to_vec(), 11, 11);
+}
+
+#[test]
+fn test_shared_lock_deadlock_basic() {
+    use kvproto::kvrpcpb::PessimisticLockKeyResultType::*;
+
+    let mut cluster = new_cluster_for_deadlock_test(3);
+    let key1 = b"slock_basic_k1";
+    let key2 = b"slock_basic_k2";
+    let (client, ctx) = build_leader_client(&mut cluster, key1);
+    let client = Arc::new(client);
+
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key1.to_vec(), 10);
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key2.to_vec(), 20);
+    // Mark both shared-lock sets as shrink-only so waiters can be tracked safely.
+    force_shared_lock_shrink_only(&client, ctx.clone(), key1.to_vec(), 100);
+    force_shared_lock_shrink_only(&client, ctx.clone(), key2.to_vec(), 101);
+
+    // txn10 tries to lock key2 and should wait on txn20's shared lock.
+    let rx_txn10_k2 = async_pessimistic_lock_resumable(client.clone(), ctx.clone(), key2, 10);
+    thread::sleep(Duration::from_millis(100));
+    // txn20 tries to lock key1 while txn10 is waiting on key2 -> deadlock detected
+    // on txn20.
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key1.to_vec()],
+        20,
+        20,
+        Some(1000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert_eq!(resp.results[0].get_type(), LockResultFailed);
+    assert!(resp.errors[0].has_deadlock());
+
+    // Release txn20's lock so txn10 can proceed.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key2.to_vec(), 20, 20);
+
+    let resp = rx_txn10_k2
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key1.to_vec(), 10, 10);
+    must_kv_pessimistic_rollback(&client, ctx, key2.to_vec(), 10, 10);
+}
+
+#[test]
+fn test_shared_lock_deadlock_cleanup_partial_edges() {
+    use kvproto::kvrpcpb::PessimisticLockKeyResultType::*;
+
+    let mut cluster = new_cluster_for_deadlock_test(3);
+    let key_a = b"slock_multi_key";
+    let key_b = b"slock_block_key";
+    let (client, ctx) = build_leader_client(&mut cluster, key_a);
+    let client = Arc::new(client);
+
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 10);
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 20);
+    // key_a has multiple shared locks; make it shrink-only for deadlock tracking.
+    force_shared_lock_shrink_only(&client, ctx.clone(), key_a.to_vec(), 102);
+
+    // txn30 holds key_b to form a cycle later.
+    must_kv_pessimistic_lock(&client, ctx.clone(), key_b.to_vec(), 30);
+
+    // txn20 waits on key_b (held by txn30).
+    let rx_txn20_kb = async_pessimistic_lock_resumable(client.clone(), ctx.clone(), key_b, 20);
+    assert_eq!(
+        rx_txn20_kb
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+
+    // txn30 tries key_a and should hit a deadlock after partially detecting shared
+    // locks.
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key_a.to_vec()],
+        30,
+        30,
+        Some(1000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert_eq!(resp.results[0].get_type(), LockResultFailed);
+    assert!(resp.errors[0].has_deadlock());
+    thread::sleep(Duration::from_millis(100));
+
+    // txn10 also waits on key_b; it should not see edge(txn30 wait for txn10 on
+    // key_a), thus no deadlock.
+    let rx_txn10_kb = async_pessimistic_lock_resumable(client.clone(), ctx.clone(), key_b, 10);
+    assert_eq!(
+        rx_txn10_kb
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+
+    // rollback txn30 to release key_b and let txn10 and txn20 proceed.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_b.to_vec(), 30, 30);
+
+    match (
+        rx_txn10_kb.recv_timeout(Duration::from_millis(100)),
+        rx_txn20_kb.recv_timeout(Duration::from_millis(100)),
+    ) {
+        (Ok(resp), Err(RecvTimeoutError::Timeout)) => {
+            // txn10 got the lock, txn20 is still waiting
+            assert!(resp.region_error.is_none());
+            assert_eq!(resp.results[0].get_type(), LockResultNormal);
+        }
+        (Err(RecvTimeoutError::Timeout), Ok(resp)) => {
+            // txn20 got the lock, txn10 is still waiting
+            assert!(resp.region_error.is_none());
+            assert_eq!(resp.results[0].get_type(), LockResultNormal);
+        }
+        _ => panic!("one of txn10 and txn20 should get the lock"),
+    }
+
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_b.to_vec(), 20, 20);
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_b.to_vec(), 10, 10);
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_a.to_vec(), 10, 10);
+    must_kv_pessimistic_rollback(&client, ctx, key_a.to_vec(), 20, 20);
+}
+
+#[test]
+fn test_shared_lock_deadlock_with_update_waiter() {
+    use kvproto::kvrpcpb::PessimisticLockKeyResultType::*;
+
+    // Owner change drops txn40's registered edge. The cycle is visible only
+    // after that wait ends and txn40 retries Detect of the current owner.
+    let mut cluster = new_cluster_for_deadlock_test_with_lock_wait_timeout(3, 2000);
+    let key_a = b"slock_update_key";
+    let key_b = b"slock_wait_key";
+    let (client, ctx) = build_leader_client(&mut cluster, key_a);
+    let client = Arc::new(client);
+
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 10);
+    must_kv_shared_pessimistic_lock(&client, ctx.clone(), key_a.to_vec(), 20);
+    // Prepare shared locks on key_a in shrink-only mode.
+    force_shared_lock_shrink_only(&client, ctx.clone(), key_a.to_vec(), 103);
+
+    // txn40 holds key_b, then waits on key_a. txn30 also waits on key_a and has
+    // higher priority. Keep 40's first wait shorter than 30 so 40 times out
+    // first after the owner change.
+    must_kv_pessimistic_lock(&client, ctx.clone(), key_b.to_vec(), 40);
+    let rx_txn30_ka =
+        async_pessimistic_lock_resumable_timeout(client.clone(), ctx.clone(), key_a, 30, 2000);
+    assert_eq!(
+        rx_txn30_ka
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+    let rx_txn40_ka =
+        async_pessimistic_lock_resumable_timeout(client.clone(), ctx.clone(), key_a, 40, 400);
+    assert_eq!(
+        rx_txn40_ka
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+
+    // Remove shared locks so txn30 gets key_a and txn40 keeps waiting on txn30.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_a.to_vec(), 10, 10);
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_a.to_vec(), 20, 20);
+
+    let resp = rx_txn30_ka
+        .recv_timeout(Duration::from_millis(100))
+        .unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+
+    let resp = rx_txn40_ka.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(
+        resp.errors[0].has_locked(),
+        "first wait must time out, not deadlock: {:?}",
+        resp.errors[0]
+    );
+    assert!(
+        !resp.errors[0].has_deadlock(),
+        "owner change must not report deadlock on this wait: {:?}",
+        resp.errors[0]
+    );
+
+    // Retry registers 40→30. Then 30 waiting on key_b (held by 40) completes
+    // the cycle.
+    let rx_txn40_ka2 =
+        async_pessimistic_lock_resumable_timeout(client.clone(), ctx.clone(), key_a, 40, 2000);
+    assert_eq!(
+        rx_txn40_ka2
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+    let resp = kv_pessimistic_lock_resumable(
+        &client,
+        ctx.clone(),
+        vec![key_b.to_vec()],
+        30,
+        30,
+        Some(2000),
+        false,
+        false,
+    );
+    assert!(resp.region_error.is_none());
+    assert_eq!(resp.results[0].get_type(), LockResultFailed);
+    assert!(resp.errors[0].has_deadlock(), "{:?}", resp.errors[0]);
+
+    // Release txn30 on key_a, then the retried txn40 can finish.
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_a.to_vec(), 30, 30);
+
+    let resp = rx_txn40_ka2
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap();
+    assert!(resp.region_error.is_none());
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(resp.results[0].get_type(), LockResultNormal);
+
+    must_kv_pessimistic_rollback(&client, ctx.clone(), key_a.to_vec(), 40, 40);
+    must_kv_pessimistic_rollback(&client, ctx, key_b.to_vec(), 40, 40);
 }

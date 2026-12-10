@@ -7,11 +7,13 @@ use std::{cell::RefCell, mem, sync::Arc};
 use collections::HashMap;
 use engine_traits::{PerfContext, PerfContextExt, PerfContextKind, PerfLevel};
 use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
-use pd_client::BucketMeta;
+use lazy_static::lazy_static;
+use pd_client::{BucketMeta, RegionWriteCfCopDetail};
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{util::build_key_range, ReadStats};
-use tikv_kv::{with_tls_engine, Engine};
+use raftstore::store::{ReadStats, util::build_key_range};
+use resource_metering::{io_collection_config, record_rocksdb_block_read_count};
+use tikv_kv::Engine;
 use tracker::get_tls_tracker_token;
 
 use crate::{
@@ -63,7 +65,7 @@ pub fn tls_collect_scan_details(cmd: CommandKind, stats: &Statistics) {
         m.borrow_mut()
             .local_scan_details
             .entry(cmd)
-            .or_insert_with(Default::default)
+            .or_default()
             .add(stats);
     });
 }
@@ -84,6 +86,11 @@ pub fn tls_collect_read_flow(
             end,
             &statistics.write.flow_stats,
             &statistics.data.flow_stats,
+            &RegionWriteCfCopDetail::new(
+                statistics.write.next,
+                statistics.write.prev,
+                statistics.write.processed_keys,
+            ),
         );
     });
 }
@@ -123,13 +130,16 @@ make_auto_flush_static_metric! {
         raw_batch_get_command,
         scan,
         batch_get,
+        buffer_batch_get,
         batch_get_command,
         prewrite,
         acquire_pessimistic_lock,
+        acquire_pessimistic_lock_resumed,
         commit,
         cleanup,
         rollback,
         pessimistic_rollback,
+        pessimistic_rollback_read_phase,
         txn_heart_beat,
         check_txn_status,
         check_secondary_locks,
@@ -140,6 +150,12 @@ make_auto_flush_static_metric! {
         pause,
         key_mvcc,
         start_ts_mvcc,
+        flashback_to_version_read_lock,
+        flashback_to_version_read_write,
+        flashback_to_version_rollback_lock,
+        flashback_to_version_write,
+        flush,
+        update_txn_status_cache,
         raw_get,
         raw_batch_get,
         raw_scan,
@@ -159,6 +175,8 @@ make_auto_flush_static_metric! {
         new,
         snapshot,
         async_snapshot_err,
+        precheck_write_ok,
+        precheck_write_err,
         snapshot_ok,
         snapshot_err,
         read_finish,
@@ -201,6 +219,8 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        hit_missing_range,
+        cache_missing_range,
     }
 
     pub label_enum CheckMemLockResult {
@@ -295,7 +315,85 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
             ServerGcKeysDetail::seek_tombstone => GcKeysDetail::seek_tombstone,
             ServerGcKeysDetail::seek_for_prev_tombstone => GcKeysDetail::seek_for_prev_tombstone,
             ServerGcKeysDetail::raw_value_tombstone => GcKeysDetail::raw_value_tombstone,
+            ServerGcKeysDetail::hit_missing_range => GcKeysDetail::hit_missing_range,
+            ServerGcKeysDetail::cache_missing_range => GcKeysDetail::cache_missing_range,
         }
+    }
+}
+
+fn with_perf_context_mut<E: Engine, T>(
+    cmd: CommandKind,
+    f: impl FnOnce(&mut dyn PerfContext) -> T,
+) -> Option<T> {
+    thread_local! {
+        static GET: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static BATCH_GET: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static BATCH_GET_COMMAND: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static SCAN: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static PREWRITE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static ACQUIRE_PESSIMISTIC_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static ACQUIRE_PESSIMISTIC_LOCK_RESUMED: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static COMMIT: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static CLEANUP: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static ROLLBACK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static PESSIMISTIC_ROLLBACK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static PESSIMISTIC_ROLLBACK_READ_PHASE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static TXN_HEART_BEAT: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static CHECK_TXN_STATUS: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static CHECK_SECONDARY_LOCKS: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static SCAN_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static RESOLVE_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static RESOLVE_LOCK_LITE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static FLUSH: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static BUFFER_BATCH_GET: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static RAW_COMPARE_AND_SWAP: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+    }
+    let tls_cell = match cmd {
+        CommandKind::get => &GET,
+        CommandKind::batch_get => &BATCH_GET,
+        CommandKind::batch_get_command => &BATCH_GET_COMMAND,
+        CommandKind::buffer_batch_get => &BUFFER_BATCH_GET,
+        CommandKind::scan => &SCAN,
+        CommandKind::prewrite => &PREWRITE,
+        CommandKind::acquire_pessimistic_lock => &ACQUIRE_PESSIMISTIC_LOCK,
+        CommandKind::acquire_pessimistic_lock_resumed => &ACQUIRE_PESSIMISTIC_LOCK_RESUMED,
+        CommandKind::commit => &COMMIT,
+        CommandKind::cleanup => &CLEANUP,
+        CommandKind::rollback => &ROLLBACK,
+        CommandKind::pessimistic_rollback => &PESSIMISTIC_ROLLBACK,
+        CommandKind::pessimistic_rollback_read_phase => &PESSIMISTIC_ROLLBACK_READ_PHASE,
+        CommandKind::txn_heart_beat => &TXN_HEART_BEAT,
+        CommandKind::check_txn_status => &CHECK_TXN_STATUS,
+        CommandKind::check_secondary_locks => &CHECK_SECONDARY_LOCKS,
+        CommandKind::scan_lock => &SCAN_LOCK,
+        CommandKind::resolve_lock => &RESOLVE_LOCK,
+        CommandKind::resolve_lock_lite => &RESOLVE_LOCK_LITE,
+        CommandKind::flush => &FLUSH,
+        CommandKind::raw_compare_and_swap => &RAW_COMPARE_AND_SWAP,
+        _ => return None,
+    };
+    tls_cell.with(|c| {
+        let mut c = c.borrow_mut();
+        let perf_context = c.get_or_insert_with(|| {
+            Box::new(E::Local::get_perf_context(
+                PerfLevel::Uninitialized,
+                PerfContextKind::Storage(cmd.get_str()),
+            )) as Box<dyn PerfContext>
+        });
+        Some(f(perf_context.as_mut()))
+    })
+}
+
+fn start_perf_context<E: Engine>(cmd: CommandKind) -> bool {
+    with_perf_context_mut::<E, _>(cmd, |perf_context| perf_context.start_observe()).is_some()
+}
+
+fn finish_perf_context<E: Engine>(cmd: CommandKind) {
+    let delta = with_perf_context_mut::<E, _>(cmd, |perf_context| {
+        perf_context.report_metrics(&[get_tls_tracker_token()])
+    });
+    if let Some(delta) = delta {
+        record_rocksdb_block_read_count(delta.block_read_count);
     }
 }
 
@@ -304,58 +402,44 @@ pub unsafe fn with_perf_context<E: Engine, Fn, T>(cmd: CommandKind, f: Fn) -> T
 where
     Fn: FnOnce() -> T,
 {
-    thread_local! {
-        static GET: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static BATCH_GET: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static BATCH_GET_COMMAND: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static SCAN: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static PREWRITE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static ACQUIRE_PESSIMISTIC_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static COMMIT: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static CLEANUP: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static ROLLBACK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static PESSIMISTIC_ROLLBACK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static TXN_HEART_BEAT: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static CHECK_TXN_STATUS: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static CHECK_SECONDARY_LOCKS: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static SCAN_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static RESOLVE_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static RESOLVE_LOCK_LITE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+    // These commands were added to PerfContext only for detailed TopSQL I/O.
+    // Preserve their previous path while detailed collection is disabled.
+    if matches!(
+        cmd,
+        CommandKind::pessimistic_rollback_read_phase | CommandKind::raw_compare_and_swap
+    ) && !io_collection_config().detailed_io_collection_enabled()
+    {
+        return f();
     }
-    let tls_cell = match cmd {
-        CommandKind::get => &GET,
-        CommandKind::batch_get => &BATCH_GET,
-        CommandKind::batch_get_command => &BATCH_GET_COMMAND,
-        CommandKind::scan => &SCAN,
-        CommandKind::prewrite => &PREWRITE,
-        CommandKind::acquire_pessimistic_lock => &ACQUIRE_PESSIMISTIC_LOCK,
-        CommandKind::commit => &COMMIT,
-        CommandKind::cleanup => &CLEANUP,
-        CommandKind::rollback => &ROLLBACK,
-        CommandKind::pessimistic_rollback => &PESSIMISTIC_ROLLBACK,
-        CommandKind::txn_heart_beat => &TXN_HEART_BEAT,
-        CommandKind::check_txn_status => &CHECK_TXN_STATUS,
-        CommandKind::check_secondary_locks => &CHECK_SECONDARY_LOCKS,
-        CommandKind::scan_lock => &SCAN_LOCK,
-        CommandKind::resolve_lock => &RESOLVE_LOCK,
-        CommandKind::resolve_lock_lite => &RESOLVE_LOCK_LITE,
-        _ => return f(),
-    };
-    tls_cell.with(|c| {
-        let mut c = c.borrow_mut();
-        let perf_context = c.get_or_insert_with(|| {
-            with_tls_engine(|engine: &E| {
-                Box::new(engine.kv_engine().get_perf_context(
-                    PerfLevel::Uninitialized,
-                    PerfContextKind::Storage(cmd.get_str()),
-                ))
-            })
-        });
-        perf_context.start_observe();
-        let res = f();
-        perf_context.report_metrics(&[get_tls_tracker_token()]);
-        res
-    })
+    if !start_perf_context::<E>(cmd) {
+        return f();
+    }
+    let res = f();
+    finish_perf_context::<E>(cmd);
+    res
+}
+
+make_static_metric! {
+    pub struct LockWaitQueueEntriesGauge: IntGauge {
+        "type" => {
+            waiters,
+            keys,
+        },
+    }
+
+    pub struct TxnStatusCacheSizeGauge: IntGauge {
+        "type" =>  {
+            used,
+            allocated,
+        }
+    }
+
+    pub struct MemoryQuotaGauge: IntGauge {
+        "type" =>  {
+            in_use,
+            capacity,
+        }
+    }
 }
 
 lazy_static! {
@@ -461,13 +545,13 @@ lazy_static! {
         register_histogram!(
             "tikv_scheduler_throttle_duration_seconds",
             "Bucketed histogram of peer commits logs duration.",
-            exponential_buckets(0.0005, 2.0, 20).unwrap()
+            exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
     pub static ref SCHED_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_command_duration_seconds",
         "Bucketed histogram of command execution",
         &["type"],
-        exponential_buckets(0.0005, 2.0, 20).unwrap()
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
     pub static ref SCHED_HISTOGRAM_VEC_STATIC: SchedDurationVec =
@@ -476,7 +560,7 @@ lazy_static! {
         "tikv_scheduler_latch_wait_duration_seconds",
         "Bucketed histogram of latch wait",
         &["type"],
-        exponential_buckets(0.0005, 2.0, 20).unwrap()
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
     pub static ref SCHED_LATCH_HISTOGRAM_VEC: SchedLatchDurationVec =
@@ -485,18 +569,20 @@ lazy_static! {
         "tikv_scheduler_processing_read_duration_seconds",
         "Bucketed histogram of processing read duration",
         &["type"],
-        exponential_buckets(0.0005, 2.0, 20).unwrap()
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
     pub static ref SCHED_PROCESSING_READ_HISTOGRAM_STATIC: ProcessingReadVec =
         auto_flush_from!(SCHED_PROCESSING_READ_HISTOGRAM_VEC, ProcessingReadVec);
-    pub static ref SCHED_PROCESSING_WRITE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_scheduler_processing_write_duration_seconds",
-        "Bucketed histogram of processing write duration",
+    pub static ref SCHED_BLOCK_READ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_scheduler_block_read_duration_seconds",
+        "Bucketed histogram of block read duration while processing read",
         &["type"],
-        exponential_buckets(0.0005, 2.0, 20).unwrap()
+        exponential_buckets(0.001, 2.0, 18).unwrap()
     )
     .unwrap();
+    pub static ref SCHED_BLOCK_READ_HISTOGRAM_VEC_STATIC: ProcessingReadVec =
+        auto_flush_from!(SCHED_BLOCK_READ_HISTOGRAM_VEC, ProcessingReadVec);
     pub static ref SCHED_TOO_BUSY_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_scheduler_too_busy_total",
         "Total count of scheduler too busy",
@@ -572,4 +658,41 @@ lazy_static! {
     .unwrap();
     pub static ref IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC: InMemoryPessimisticLockingCounter =
         auto_flush_from!(IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER, InMemoryPessimisticLockingCounter);
+
+    pub static ref LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC: LockWaitQueueEntriesGauge = register_static_int_gauge_vec!(
+        LockWaitQueueEntriesGauge,
+        "tikv_lock_wait_queue_entries_gauge_vec",
+        "Statistics of the lock wait queue's state",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref LOCK_WAIT_QUEUE_LENGTH_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_lock_wait_queue_length",
+        "Statistics of length of queues counted when enqueueing",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
+    )
+    .unwrap();
+
+    pub static ref SCHED_TXN_STATUS_CACHE_SIZE: TxnStatusCacheSizeGauge = register_static_int_gauge_vec!(
+        TxnStatusCacheSizeGauge,
+        "tikv_scheduler_txn_status_cache_size",
+        "Statistics of size and capacity of txn status cache (represented in count of entries)",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref SCHED_TXN_MEMORY_QUOTA: MemoryQuotaGauge = register_static_int_gauge_vec!(
+        MemoryQuotaGauge,
+        "tikv_scheduler_memory_quota_size",
+        "Statistics of in_use and capacity of scheduler memory quota",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref SCHED_TXN_RUNNING_COMMANDS: IntGauge = register_int_gauge!(
+        "tikv_scheduler_running_commands",
+        "The count of running scheduler commands"
+    )
+    .unwrap();
 }

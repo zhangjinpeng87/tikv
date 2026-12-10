@@ -13,10 +13,10 @@ use std::{
 use bytes::Bytes;
 use futures::stream::{self, Stream};
 use futures_util::io::AsyncRead;
-use http::status::StatusCode;
-use rand::{thread_rng, Rng};
-use rusoto_core::{request::HttpDispatchError, RusotoError};
-use tokio::{runtime::Builder, time::sleep};
+use tokio::runtime::Builder;
+
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(32);
+const MAX_RETRY_TIMES: usize = 14;
 
 /// Wrapper of an `AsyncRead` instance, exposed as a `Sync` `Stream` of `Bytes`.
 pub struct AsyncReadAsSyncStreamOfBytes<R> {
@@ -71,12 +71,12 @@ pub fn error_stream(e: io::Error) -> impl Stream<Item = io::Result<Bytes>> + Unp
 /// otherwise the executor's states may be disrupted.
 ///
 /// This means the future must only use async functions.
-// FIXME: get rid of this function, so that futures_executor::block_on is sufficient.
+// FIXME: get rid of this function, so that futures_executor::block_on is
+// sufficient.
 pub fn block_on_external_io<F: Future>(f: F) -> F::Output {
     // we need a Tokio runtime, Tokio futures require Tokio executor.
     Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
+        .enable_all()
         .build()
         .expect("failed to create Tokio runtime")
         .block_on(f)
@@ -90,35 +90,161 @@ pub trait RetryError {
 
 /// Retries a future execution.
 ///
-/// This method implements truncated exponential back-off retry strategies outlined in
-/// <https://docs.aws.amazon.com/general/latest/gr/api-retries.html> and
+/// This method implements truncated exponential back-off retry strategies
+/// outlined in <https://docs.aws.amazon.com/general/latest/gr/api-retries.html> and
 /// <https://cloud.google.com/storage/docs/exponential-backoff>
 /// Since rusoto does not have transparent auto-retry
 /// (<https://github.com/rusoto/rusoto/issues/234>), we need to implement this manually.
-pub async fn retry<G, T, F, E>(mut action: G) -> Result<T, E>
+pub async fn retry<G, T, F, E>(action: G) -> Result<T, E>
 where
     G: FnMut() -> F,
     F: Future<Output = Result<T, E>>,
     E: RetryError,
 {
-    const MAX_RETRY_DELAY: Duration = Duration::from_secs(32);
-    const MAX_RETRY_TIMES: usize = 4;
-    let mut retry_wait_dur = Duration::from_secs(1);
+    retry_ext(action, RetryExt::default()).await
+}
 
-    let mut final_result = action().await;
-    for _ in 1..MAX_RETRY_TIMES {
-        if let Err(e) = &final_result {
-            if e.is_retryable() {
-                let backoff = thread_rng().gen_range(0..1000);
-                sleep(retry_wait_dur + Duration::from_millis(backoff)).await;
-                retry_wait_dur = MAX_RETRY_DELAY.min(retry_wait_dur * 2);
-                final_result = action().await;
-                continue;
+/// The extra configuration for retry.
+pub struct RetryExt<E> {
+    pub on_failure: Option<Box<dyn FnMut(&E) + Send + Sync + 'static>>,
+    pub max_retry_times: usize,
+    pub max_retry_delay: Duration,
+}
+
+impl<E> RetryExt<E> {
+    /// Attaches the failure hook to the ext.
+    pub fn with_fail_hook<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&E) + Send + Sync + 'static,
+    {
+        self.on_failure = Some(Box::new(f));
+        self
+    }
+
+    /// Attaches the maximum retry times to the ext.
+    pub fn with_max_retry_times(mut self, max_retry_times: usize) -> Self {
+        self.max_retry_times = max_retry_times;
+        self
+    }
+
+    /// Attaches the maximum retry delay to the ext.
+    pub fn with_max_retry_delay(mut self, max_retry_delay: Duration) -> Self {
+        self.max_retry_delay = max_retry_delay;
+        self
+    }
+}
+
+// If we use the default derive macro, it would complain that `E` isn't
+// `Default` :(
+impl<E> Default for RetryExt<E> {
+    fn default() -> Self {
+        Self {
+            on_failure: Default::default(),
+            max_retry_times: MAX_RETRY_TIMES,
+            max_retry_delay: MAX_RETRY_DELAY,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub mod __macro_helper {
+    #[doc(hidden)]
+    pub use rand::Rng as __rand_Rng;
+    #[doc(hidden)]
+    pub use rand::thread_rng as __thread_rng;
+    #[doc(hidden)]
+    pub use tokio::time::sleep as __tokio_sleep;
+}
+
+/// JustRetry wraps an error to [`RetryError`] which will always be retryed.
+#[derive(Debug, derive_more::Deref, derive_more::DerefMut, derive_more::Display)]
+pub struct JustRetry<E>(pub E);
+
+impl<E> RetryError for JustRetry<E> {
+    fn is_retryable(&self) -> bool {
+        true
+    }
+}
+
+/// retry_expr! make a future that evaluates the expression and retry when it
+/// evaluated to an `Err`. The expression will be evaluated multi-times.
+///
+/// This would be useful when your action cannot be sealed into a `FnMut`, say,
+/// the action captures some local variables, rustc will complain that `FnMut`
+/// cannot return reference to things it captures.
+///
+/// When possible, prefer using `retry_ext`, which is a normal function. Normal
+/// functions are more friendly to static analysis.
+#[macro_export]
+macro_rules! retry_expr {
+    ($action:expr) => {
+        $crate::retry_expr!($action, $crate::stream::RetryExt::default())
+    };
+    ($action:expr, $ext:expr) => {
+        async {
+            use $crate::stream::{__macro_helper, RetryError};
+
+            let mut ext: $crate::stream::RetryExt<_> = $ext;
+            let max_retry_times = ext.max_retry_times;
+            let mut retry_wait_dur = ::std::time::Duration::from_secs(1);
+            let mut retry_time = 0;
+            loop {
+                match { $action }.await {
+                    Ok(r) => return Ok(r),
+                    Err(e) => {
+                        if let Some(ref mut f) = ext.on_failure {
+                            f(&e);
+                        }
+                        if !RetryError::is_retryable(&e) {
+                            return Err(e);
+                        }
+                        retry_time += 1;
+                        if retry_time > max_retry_times {
+                            return Err(e);
+                        }
+                    }
+                }
+                use __macro_helper::__rand_Rng;
+                let backoff = __macro_helper::__thread_rng().gen_range(0..1000);
+                __macro_helper::__tokio_sleep(
+                    retry_wait_dur + ::std::time::Duration::from_millis(backoff),
+                )
+                .await;
+                retry_wait_dur = ext.max_retry_delay.min(retry_wait_dur * 2);
             }
         }
-        break;
-    }
-    final_result
+    };
+}
+
+/// Retires a future execution. Comparing to `retry`, this version allows more
+/// configurations.
+pub async fn retry_all_ext<G, T, F, E>(mut action: G, ext: RetryExt<JustRetry<E>>) -> Result<T, E>
+where
+    G: FnMut() -> F,
+    F: Future<Output = Result<T, E>>,
+{
+    use futures::TryFutureExt;
+    retry_expr!(action().map_err(JustRetry), ext)
+        .await
+        .map_err(|err| err.0)
+}
+
+/// Retires a future execution. Comparing to `retry`, this version allows more
+/// configurations.
+pub async fn retry_ext<G, T, F, E>(mut action: G, mut ext: RetryExt<E>) -> Result<T, E>
+where
+    G: FnMut() -> F,
+    F: Future<Output = Result<T, E>>,
+    E: RetryError,
+{
+    ext.max_retry_times = (|| {
+        fail::fail_point!("retry_count", |t| t
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(ext.max_retry_times));
+        ext.max_retry_times
+    })();
+
+    retry_expr!(action(), ext).await
 }
 
 // Return an error if the future does not finish by the timeout
@@ -136,22 +262,54 @@ where
     }
 }
 
-pub fn http_retriable(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT
-}
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, pin::Pin};
 
-impl<E> RetryError for RusotoError<E> {
-    fn is_retryable(&self) -> bool {
-        match self {
-            Self::HttpDispatch(e) => e.is_retryable(),
-            Self::Unknown(resp) if http_retriable(resp.status) => true,
-            _ => false,
+    use futures::{Future, FutureExt};
+
+    use super::RetryError;
+    use crate::stream::retry;
+
+    #[derive(Debug)]
+    struct TriviallyRetry;
+
+    impl RetryError for TriviallyRetry {
+        fn is_retryable(&self) -> bool {
+            true
         }
     }
-}
 
-impl RetryError for HttpDispatchError {
-    fn is_retryable(&self) -> bool {
-        true
+    fn assert_send<T: Send>(_t: T) {}
+
+    #[test]
+    fn test_retry_is_send_even_return_type_not_sync() {
+        #[allow(dead_code)]
+        struct BangSync(Option<RefCell<()>>);
+        let fut = retry(|| futures::future::ok::<_, TriviallyRetry>(BangSync(None)));
+        assert_send(fut)
+    }
+
+    fn gen_action_fail_for(
+        n_times: usize,
+    ) -> impl FnMut() -> Pin<Box<dyn Future<Output = Result<(), TriviallyRetry>>>> {
+        let mut n = 0;
+        move || {
+            if n < n_times {
+                n += 1;
+                futures::future::err(TriviallyRetry).boxed()
+            } else {
+                futures::future::ok(()).boxed()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failure() {
+        fail::cfg("retry_count", "return(2)").unwrap();
+        let r = retry(gen_action_fail_for(3)).await;
+        assert!(r.is_err(), "{:?}", r);
+        let r = retry(gen_action_fail_for(1)).await;
+        assert!(r.is_ok(), "{:?}", r);
     }
 }

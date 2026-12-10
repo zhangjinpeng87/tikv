@@ -2,14 +2,12 @@
 
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
-use hyper::{body, Client, StatusCode, Uri};
+use hyper::{Client, StatusCode, Uri, body};
+use raftstore::store::region_meta::RegionMeta;
 use security::SecurityConfig;
-use test_raftstore::{new_server_cluster, Simulator};
-use tikv::{
-    config::ConfigController,
-    server::status_server::{region_meta::RegionMeta, StatusServer},
-};
-use tikv_util::HandyRwLock;
+use service::service_manager::GrpcServiceManager;
+use test_raftstore::new_server_cluster;
+use tikv::{config::ConfigController, server::status_server::StatusServer};
 
 async fn check(authority: SocketAddr, region_id: u64) -> Result<(), Box<dyn Error>> {
     let client = Client::new();
@@ -38,21 +36,23 @@ fn test_region_meta_endpoint() {
     cluster.run();
     let region = cluster.get_region(b"");
     let region_id = region.get_id();
-    let peer = region.get_peers().get(0);
+    let peer = region.get_peers().first();
     assert!(peer.is_some());
     let store_id = peer.unwrap().get_store_id();
-    let router = cluster.sim.rl().get_router(store_id);
-    assert!(router.is_some());
+    let router = cluster.raft_extension(store_id);
     let mut status_server = StatusServer::new(
         1,
         ConfigController::default(),
         Arc::new(SecurityConfig::default()),
-        router.unwrap(),
-        std::env::temp_dir(),
+        router,
+        None,
+        GrpcServiceManager::dummy(),
+        None,
+        Default::default(),
     )
     .unwrap();
     let addr = format!("127.0.0.1:{}", test_util::alloc_port());
-    assert!(status_server.start(addr).is_ok());
+    status_server.start(addr).unwrap();
     let check_task = check(status_server.listening_addr(), region_id);
     let rt = tokio::runtime::Runtime::new().unwrap();
     if let Err(err) = rt.block_on(check_task) {

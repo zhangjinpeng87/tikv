@@ -2,12 +2,16 @@
 
 use std::{
     cmp::{Ord, Ordering as CmpOrdering, PartialOrd, Reverse},
-    collections::BinaryHeap,
+    collections::{BTreeMap, BinaryHeap},
     fmt,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+    },
     time::Duration,
 };
 
+use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
@@ -17,73 +21,81 @@ use futures::compat::Future01CompatExt;
 use grpcio::Environment;
 use kvproto::{
     cdcpb::{
-        ChangeDataRequest, ChangeDataRequestKvApi, ClusterIdMismatch as ErrorClusterIdMismatch,
+        ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
         Compatibility as ErrorCompatibility, DuplicateRequest as ErrorDuplicateRequest,
         Error as EventError, Event, Event_oneof_event, ResolvedTs,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
-    tikvpb::TikvClient,
 };
 use online_config::{ConfigChange, OnlineConfig};
 use pd_client::{Feature, PdClient};
 use raftstore::{
-    coprocessor::{CmdBatch, ObserveID},
-    router::RaftStoreRouter,
-    store::{
-        fsm::{ChangeObserver, StoreMeta},
-        msg::{Callback, SignificantMsg},
-        RegionReadProgressRegistry,
-    },
+    coprocessor::{CmdBatch, ObserveId},
+    router::CdcHandle,
+    store::fsm::store::StoreRegionMeta,
 };
-use resolved_ts::Resolver;
+use resolved_ts::{LeadershipResolver, resolve_by_raft};
 use security::SecurityManager;
-use tikv::{config::CdcConfig, storage::Statistics};
+use tikv::{
+    config::{CdcConfig, ResolvedTsConfig},
+    storage::{Statistics, kv::LocalTablets},
+};
 use tikv_util::{
-    debug, error, impl_display_as_debug, info,
+    debug, defer, error, impl_display_as_debug, info,
+    memory::MemoryQuota,
+    mpsc::bounded,
+    slow_log,
     sys::thread::ThreadBuildWrapper,
-    time::Limiter,
+    thread_name_prefix::{CDC_WORKER_THREAD, TSO_THREAD},
+    time::{Instant, Limiter, SlowTimer},
     timer::SteadyTimer,
     warn,
     worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
 };
 use tokio::{
     runtime::{Builder, Runtime},
-    sync::{Mutex, Semaphore},
+    sync::Semaphore,
 };
-use txn_types::{TimeStamp, TxnExtra, TxnExtraScheduler};
+use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
-    channel::{CdcEvent, MemoryQuota, SendError},
-    delegate::{on_init_downstream, Delegate, Downstream, DownstreamID, DownstreamState},
+    CdcObserver, Error,
+    channel::{Barrier, CdcEvent, SendError},
+    delegate::{Delegate, Downstream, DownstreamId, DownstreamState, MiniLock, on_init_downstream},
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
-    service::{Conn, ConnID, FeatureGate},
-    CdcObserver, Error,
+    service::{Conn, FeatureGate, RequestId, validate_kv_api},
+    types::ConnId,
 };
 
 const FEATURE_RESOLVED_TS_STORE: Feature = Feature::require(5, 0, 0);
-const METRICS_FLUSH_INTERVAL: u64 = 10_000; // 10s
-// 10 minutes, it's the default gc life time of TiDB
-// and is long enough for most transactions.
-const WARN_RESOLVED_TS_LAG_THRESHOLD: Duration = Duration::from_secs(600);
-// Suppress repeat resolved ts lag warning.
-const WARN_RESOLVED_TS_COUNT_THRESHOLD: usize = 10;
+const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
 pub enum Deregister {
-    Downstream {
+    Conn(ConnId),
+    Request {
+        conn_id: ConnId,
+        request_id: RequestId,
+    },
+    Region {
+        conn_id: ConnId,
+        request_id: RequestId,
         region_id: u64,
-        downstream_id: DownstreamID,
-        conn_id: ConnID,
+    },
+    Downstream {
+        conn_id: ConnId,
+        request_id: RequestId,
+        region_id: u64,
+        downstream_id: DownstreamId,
         err: Option<Error>,
     },
     Delegate {
         region_id: u64,
-        observe_id: ObserveID,
+        observe_id: ObserveId,
         err: Error,
     },
-    Conn(ConnID),
 }
 
 impl_display_as_debug!(Deregister);
@@ -92,17 +104,41 @@ impl fmt::Debug for Deregister {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("Deregister");
         match self {
+            Deregister::Conn(ref conn_id) => de
+                .field("deregister", &"conn")
+                .field("conn_id", conn_id)
+                .finish(),
+            Deregister::Request {
+                ref conn_id,
+                ref request_id,
+            } => de
+                .field("deregister", &"request")
+                .field("conn_id", conn_id)
+                .field("request_id", request_id)
+                .finish(),
+            Deregister::Region {
+                ref conn_id,
+                ref request_id,
+                ref region_id,
+            } => de
+                .field("deregister", &"region")
+                .field("conn_id", conn_id)
+                .field("request_id", request_id)
+                .field("region_id", region_id)
+                .finish(),
             Deregister::Downstream {
+                ref conn_id,
+                ref request_id,
                 ref region_id,
                 ref downstream_id,
-                ref conn_id,
                 ref err,
             } => de
                 .field("deregister", &"downstream")
+                .field("conn_id", conn_id)
+                .field("request_id", request_id)
                 .field("region_id", region_id)
                 .field("downstream_id", downstream_id)
-                .field("conn_id", conn_id)
-                .field("err", err)
+                .field("error", err)
                 .finish(),
             Deregister::Delegate {
                 ref region_id,
@@ -112,11 +148,7 @@ impl fmt::Debug for Deregister {
                 .field("deregister", &"delegate")
                 .field("region_id", region_id)
                 .field("observe_id", observe_id)
-                .field("err", err)
-                .finish(),
-            Deregister::Conn(ref conn_id) => de
-                .field("deregister", &"conn")
-                .field("conn_id", conn_id)
+                .field("error", err)
                 .finish(),
         }
     }
@@ -127,43 +159,55 @@ type InitCallback = Box<dyn FnOnce() + Send>;
 pub enum Validate {
     Region(u64, Box<dyn FnOnce(Option<&Delegate>) + Send>),
     OldValueCache(Box<dyn FnOnce(&OldValueCache) + Send>),
+    UnresolvedRegion(Box<dyn FnOnce(usize) + Send>),
 }
 
 pub enum Task {
     Register {
         request: ChangeDataRequest,
         downstream: Downstream,
-        conn_id: ConnID,
-        version: semver::Version,
     },
     Deregister(Deregister),
     OpenConn {
         conn: Conn,
     },
+    SetConnVersion {
+        conn_id: ConnId,
+        version: semver::Version,
+        explicit_features: Vec<&'static str>,
+    },
     MultiBatch {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
     },
-    MinTS {
+    MinTs {
         regions: Vec<u64>,
         min_ts: TimeStamp,
+        current_ts: TimeStamp,
     },
-    ResolverReady {
-        observe_id: ObserveID,
+    FinishScanLocks {
+        observe_id: ObserveId,
         region: Region,
-        resolver: Resolver,
+        locks: BTreeMap<Key, MiniLock>,
     },
-    RegisterMinTsEvent,
+    RegisterMinTsEvent {
+        leader_resolver: LeadershipResolver,
+        // The time at which the event actually occurred.
+        event_time: Instant,
+    },
     // The result of ChangeCmd should be returned from CDC Endpoint to ensure
     // the downstream switches to Normal after the previous commands was sunk.
     InitDownstream {
+        conn_id: ConnId,
         region_id: u64,
-        downstream_id: DownstreamID,
+        request_id: RequestId,
+        observe_id: ObserveId,
+        downstream_id: DownstreamId,
         downstream_state: Arc<AtomicCell<DownstreamState>>,
+        build_resolver: Arc<AtomicBool>,
         // `incremental_scan_barrier` will be sent into `sink` to ensure all delta changes
         // are delivered to the downstream. And then incremental scan can start.
-        sink: crate::channel::Sink,
-        incremental_scan_barrier: CdcEvent,
+        incremental_scan_barrier: Barrier,
         cb: InitCallback,
     },
     TxnExtra(TxnExtra),
@@ -180,16 +224,13 @@ impl fmt::Debug for Task {
             Task::Register {
                 ref request,
                 ref downstream,
-                ref conn_id,
-                ref version,
                 ..
             } => de
                 .field("type", &"register")
                 .field("register request", request)
                 .field("request", request)
-                .field("id", &downstream.get_id())
-                .field("conn_id", conn_id)
-                .field("version", version)
+                .field("id", &downstream.id)
+                .field("conn_id", &downstream.conn_id)
                 .finish(),
             Task::Deregister(deregister) => de
                 .field("type", &"deregister")
@@ -199,36 +240,61 @@ impl fmt::Debug for Task {
                 .field("type", &"open_conn")
                 .field("conn_id", &conn.get_id())
                 .finish(),
+            Task::SetConnVersion {
+                ref conn_id,
+                ref version,
+                ref explicit_features,
+            } => de
+                .field("type", &"set_conn_version")
+                .field("conn_id", conn_id)
+                .field("version", version)
+                .field("explicit_features", explicit_features)
+                .finish(),
             Task::MultiBatch { multi, .. } => de
                 .field("type", &"multi_batch")
                 .field("multi_batch", &multi.len())
                 .finish(),
-            Task::MinTS { ref min_ts, .. } => {
-                de.field("type", &"mit_ts").field("min_ts", min_ts).finish()
-            }
-            Task::ResolverReady {
+            Task::MinTs {
+                ref min_ts,
+                ref current_ts,
+                ..
+            } => de
+                .field("type", &"mit_ts")
+                .field("current_ts", current_ts)
+                .field("min_ts", min_ts)
+                .finish(),
+            Task::FinishScanLocks {
                 ref observe_id,
                 ref region,
                 ..
             } => de
-                .field("type", &"resolver_ready")
+                .field("type", &"finish_scan_locks")
                 .field("observe_id", &observe_id)
                 .field("region_id", &region.get_id())
                 .finish(),
-            Task::RegisterMinTsEvent => de.field("type", &"register_min_ts").finish(),
+            Task::RegisterMinTsEvent { ref event_time, .. } => {
+                de.field("event_time", &event_time).finish()
+            }
             Task::InitDownstream {
+                ref conn_id,
                 ref region_id,
+                ref request_id,
+                ref observe_id,
                 ref downstream_id,
                 ..
             } => de
                 .field("type", &"init_downstream")
+                .field("conn_id", &conn_id)
                 .field("region_id", &region_id)
-                .field("downstream", &downstream_id)
+                .field("request_id", &request_id)
+                .field("downstream_id", &downstream_id)
+                .field("observe_id", &observe_id)
                 .finish(),
             Task::TxnExtra(_) => de.field("type", &"txn_extra").finish(),
             Task::Validate(validate) => match validate {
                 Validate::Region(region_id, _) => de.field("region_id", &region_id).finish(),
                 Validate::OldValueCache(_) => de.finish(),
+                Validate::UnresolvedRegion(_) => de.finish(),
             },
             Task::ChangeConfig(change) => de
                 .field("type", &"change_config")
@@ -238,8 +304,8 @@ impl fmt::Debug for Task {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct ResolvedRegion {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ResolvedRegion {
     region_id: u64,
     resolved_ts: TimeStamp,
 }
@@ -256,13 +322,14 @@ impl Ord for ResolvedRegion {
     }
 }
 
-struct ResolvedRegionHeap {
+#[derive(Default, Debug)]
+pub(crate) struct ResolvedRegionHeap {
     // BinaryHeap is max heap, so we reverse order to get a min heap.
     heap: BinaryHeap<Reverse<ResolvedRegion>>,
 }
 
 impl ResolvedRegionHeap {
-    fn push(&mut self, region_id: u64, resolved_ts: TimeStamp) {
+    pub(crate) fn push(&mut self, region_id: u64, resolved_ts: TimeStamp) {
         self.heap.push(Reverse(ResolvedRegion {
             region_id,
             resolved_ts,
@@ -286,113 +353,214 @@ impl ResolvedRegionHeap {
         (min_resolved_ts, outliers)
     }
 
-    fn to_hash_set(&self) -> (TimeStamp, HashSet<u64>) {
-        let mut min_resolved_ts = TimeStamp::max();
-        let mut regions = HashSet::with_capacity_and_hasher(self.heap.len(), Default::default());
-        for resolved_region in &self.heap {
-            regions.insert(resolved_region.0.region_id);
-            if min_resolved_ts > resolved_region.0.resolved_ts {
-                min_resolved_ts = resolved_region.0.resolved_ts;
-            }
-        }
-        (min_resolved_ts, regions)
-    }
-
-    fn clear(&mut self) {
-        self.heap.clear();
-    }
-
-    fn reset_and_shrink_to(&mut self, min_capacity: usize) {
-        self.clear();
-        self.heap.shrink_to(min_capacity);
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
     }
 }
 
-pub struct Endpoint<T, E> {
+#[derive(Default, Debug)]
+pub(crate) struct Advance {
+    // multiplexing means one region can be subscribed multiple times in one `Conn`,
+    // in which case progresses are grouped by (ConnId, request_id).
+    pub(crate) multiplexing: HashMap<(ConnId, RequestId), ResolvedRegionHeap>,
+
+    // exclusive means one region can only be subscribed one time in one `Conn`,
+    // in which case progresses are grouped by ConnId.
+    pub(crate) exclusive: HashMap<ConnId, ResolvedRegionHeap>,
+
+    // To be compatible with old TiCDC client before v4.0.8.
+    // TODO(qupeng): we can deprecate support for too old TiCDC clients.
+    // map[(ConnId, region_id)]->(request_id, ts).
+    pub(crate) compat: HashMap<(ConnId, u64), (RequestId, TimeStamp)>,
+
+    pub(crate) scan_finished: usize,
+
+    pub(crate) blocked_on_scan: usize,
+
+    pub(crate) blocked_on_locks: usize,
+
+    min_resolved_ts: u64,
+    min_ts_region_id: u64,
+}
+
+impl Advance {
+    fn emit_resolved_ts(&mut self, connections: &HashMap<ConnId, Conn>) {
+        let handle_send_result = |conn: &Conn, res: Result<(), SendError>| match res {
+            Ok(_) => {}
+            Err(SendError::Disconnected) => {
+                debug!("cdc send event failed, disconnected";
+                        "conn_id" => ?conn.get_id(), "downstream" => ?conn.get_peer());
+            }
+            Err(SendError::Full) | Err(SendError::Congested) => {
+                info!("cdc send event failed, full";
+                        "conn_id" => ?conn.get_id(), "downstream" => ?conn.get_peer());
+            }
+        };
+
+        let mut batch_min_resolved_ts = 0;
+        let mut batch_min_ts_region_id = 0;
+        let mut batch_send = |ts: u64, conn: &Conn, req_id: RequestId, regions: Vec<u64>| {
+            if batch_min_resolved_ts == 0 || batch_min_resolved_ts > ts {
+                batch_min_resolved_ts = ts;
+                if !regions.is_empty() {
+                    batch_min_ts_region_id = regions[0];
+                }
+            }
+
+            let mut resolved_ts = ResolvedTs::default();
+            resolved_ts.ts = ts;
+            resolved_ts.request_id = req_id.0;
+            *resolved_ts.mut_regions() = regions;
+
+            let res = conn
+                .get_sink()
+                .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
+            handle_send_result(conn, res);
+        };
+
+        let mut compat_min_resolved_ts = 0;
+        let mut compat_min_ts_region_id = 0;
+        let mut compat_send = |ts: u64, conn: &Conn, region_id: u64, req_id: RequestId| {
+            if compat_min_resolved_ts == 0 || compat_min_resolved_ts > ts {
+                compat_min_resolved_ts = ts;
+                compat_min_ts_region_id = region_id;
+            }
+
+            let event = Event {
+                region_id,
+                request_id: req_id.0,
+                event: Some(Event_oneof_event::ResolvedTs(ts)),
+                ..Default::default()
+            };
+            let res = conn
+                .get_sink()
+                .unbounded_send(CdcEvent::Event(event), false);
+            handle_send_result(conn, res);
+        };
+
+        let multiplexing = std::mem::take(&mut self.multiplexing).into_iter();
+        let exclusive = std::mem::take(&mut self.exclusive).into_iter();
+        let unioned = multiplexing
+            .map(|((a, b), c)| (a, b, c))
+            .chain(exclusive.map(|(a, c)| (a, RequestId(0), c)));
+
+        for (conn_id, req_id, mut region_ts_heap) in unioned {
+            let conn = connections.get(&conn_id).unwrap();
+            let mut batch_count = 8;
+            while !region_ts_heap.is_empty() {
+                let (ts, regions) = region_ts_heap.pop(batch_count);
+                if conn.features().contains(FeatureGate::BATCH_RESOLVED_TS) {
+                    batch_send(ts.into_inner(), conn, req_id, Vec::from_iter(regions));
+                }
+                batch_count *= 4;
+            }
+        }
+
+        for ((conn_id, region_id), (req_id, ts)) in std::mem::take(&mut self.compat) {
+            let conn = connections.get(&conn_id).unwrap();
+            compat_send(ts.into_inner(), conn, region_id, req_id);
+        }
+
+        if batch_min_resolved_ts > 0 {
+            self.min_resolved_ts = batch_min_resolved_ts;
+            self.min_ts_region_id = batch_min_ts_region_id;
+        } else {
+            self.min_resolved_ts = compat_min_resolved_ts;
+            self.min_ts_region_id = compat_min_ts_region_id;
+        }
+    }
+}
+
+pub struct Endpoint<T, E, S> {
     cluster_id: u64,
 
     capture_regions: HashMap<u64, Delegate>,
-    connections: HashMap<ConnID, Conn>,
+    connections: HashMap<ConnId, Conn>,
     scheduler: Scheduler<Task>,
-    raft_router: T,
-    engine: E,
+    cdc_handle: T,
+    tablets: LocalTablets<E>,
     observer: CdcObserver,
 
     pd_client: Arc<dyn PdClient>,
     timer: SteadyTimer,
     tso_worker: Runtime,
-    store_meta: Arc<StdMutex<StoreMeta>>,
-    /// The concurrency manager for transactions. It's needed for CDC to check locks when
-    /// calculating resolved_ts.
+    store_meta: Arc<StdMutex<S>>,
+    /// The concurrency manager for transactions. It's needed for CDC to check
+    /// locks when calculating resolved_ts.
     concurrency_manager: ConcurrencyManager,
 
+    raftstore_v2: bool,
     config: CdcConfig,
+    resolved_ts_config: ResolvedTsConfig,
     api_version: ApiVersion,
 
-    // Incremental scan
+    // Incremental scan stuffs.
     workers: Runtime,
+    scan_task_counter: Arc<AtomicIsize>,
     scan_concurrency_semaphore: Arc<Semaphore>,
     scan_speed_limiter: Limiter,
+    fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
-    sink_memory_quota: MemoryQuota,
+    sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
-    resolved_region_heap: ResolvedRegionHeap,
 
-    // Check leader
-    // store_id -> client
-    tikv_clients: Arc<Mutex<HashMap<u64, TikvClient>>>,
-    env: Arc<Environment>,
-    security_mgr: Arc<SecurityManager>,
-    region_read_progress: RegionReadProgressRegistry,
+    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
 
     // Metrics and logging.
+    current_ts: TimeStamp,
     min_resolved_ts: TimeStamp,
     min_ts_region_id: u64,
     resolved_region_count: usize,
     unresolved_region_count: usize,
-    warn_resolved_ts_repeat_count: usize,
 }
 
-impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
+impl<T: 'static + CdcHandle<E>, E: KvEngine, S: StoreRegionMeta> Endpoint<T, E, S> {
     pub fn new(
         cluster_id: u64,
         config: &CdcConfig,
+        resolved_ts_config: &ResolvedTsConfig,
+        raftstore_v2: bool,
         api_version: ApiVersion,
         pd_client: Arc<dyn PdClient>,
         scheduler: Scheduler<Task>,
-        raft_router: T,
-        engine: E,
+        cdc_handle: T,
+        tablets: LocalTablets<E>,
         observer: CdcObserver,
-        store_meta: Arc<StdMutex<StoreMeta>>,
+        store_meta: Arc<StdMutex<S>>,
         concurrency_manager: ConcurrencyManager,
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
-        sink_memory_quota: MemoryQuota,
-    ) -> Endpoint<T, E> {
+        sink_memory_quota: Arc<MemoryQuota>,
+        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+    ) -> Endpoint<T, E, S> {
         let workers = Builder::new_multi_thread()
-            .thread_name("cdcwkr")
+            .thread_name(CDC_WORKER_THREAD)
             .worker_threads(config.incremental_scan_threads)
-            .after_start_wrapper(|| {})
-            .before_stop_wrapper(|| {})
+            .with_sys_hooks()
             .build()
             .unwrap();
         let tso_worker = Builder::new_multi_thread()
-            .thread_name("tso")
+            .thread_name(TSO_THREAD)
             .worker_threads(config.tso_worker_threads)
             .enable_time()
-            .after_start_wrapper(|| {})
-            .before_stop_wrapper(|| {})
+            .with_sys_hooks()
             .build()
             .unwrap();
 
-        // Initialized for the first time, subsequent adjustments will be made based on configuration updates.
+        // Initialized for the first time, subsequent adjustments will be made based on
+        // configuration updates.
         let scan_concurrency_semaphore =
             Arc::new(Semaphore::new(config.incremental_scan_concurrency));
         let old_value_cache = OldValueCache::new(config.old_value_cache_memory_quota);
-        let speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
+        let scan_speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
             config.incremental_scan_speed_limit.0 as f64
+        } else {
+            f64::INFINITY
+        });
+        let fetch_speed_limiter = Limiter::new(if config.incremental_fetch_speed_limit.0 > 0 {
+            config.incremental_fetch_speed_limit.0 as f64
         } else {
             f64::INFINITY
         });
@@ -403,85 +571,101 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
         // Assume 1KB per entry.
         let max_scan_batch_size = 1024;
 
-        let region_read_progress = store_meta.lock().unwrap().region_read_progress.clone();
-        let ep = Endpoint {
-            cluster_id,
+        let region_read_progress = store_meta.lock().unwrap().region_read_progress().clone();
+        let store_resolver_gc_interval = Duration::from_secs(60);
+        let leader_resolver = LeadershipResolver::new(
+            store_meta.lock().unwrap().store_id(),
+            pd_client.clone(),
             env,
             security_mgr,
+            region_read_progress,
+            store_resolver_gc_interval,
+        );
+        let ep = Endpoint {
+            cluster_id,
+
             capture_regions: HashMap::default(),
             connections: HashMap::default(),
             scheduler,
-            pd_client,
-            tso_worker,
-            timer: SteadyTimer::default(),
-            scan_speed_limiter: speed_limiter,
-            max_scan_batch_bytes,
-            max_scan_batch_size,
-            config: config.clone(),
-            api_version,
-            workers,
-            scan_concurrency_semaphore,
-            raft_router,
-            engine,
+            cdc_handle,
+            tablets,
             observer,
+
+            pd_client,
+            timer: SteadyTimer::default(),
+            tso_worker,
             store_meta,
             concurrency_manager,
+
+            raftstore_v2,
+            config: config.clone(),
+            resolved_ts_config: resolved_ts_config.clone(),
+            api_version,
+
+            workers,
+            scan_task_counter: Arc::default(),
+            scan_concurrency_semaphore,
+            scan_speed_limiter,
+            fetch_speed_limiter,
+            max_scan_batch_bytes,
+            max_scan_batch_size,
+            sink_memory_quota,
+
+            old_value_cache,
+            causal_ts_provider,
+
+            current_ts: TimeStamp::zero(),
             min_resolved_ts: TimeStamp::max(),
             min_ts_region_id: 0,
-            resolved_region_heap: ResolvedRegionHeap {
-                heap: BinaryHeap::new(),
-            },
-            old_value_cache,
             resolved_region_count: 0,
             unresolved_region_count: 0,
-            sink_memory_quota,
-            tikv_clients: Arc::new(Mutex::new(HashMap::default())),
-            region_read_progress,
-            // Log the first resolved ts warning.
-            warn_resolved_ts_repeat_count: WARN_RESOLVED_TS_COUNT_THRESHOLD,
         };
-        ep.register_min_ts_event();
+        ep.register_min_ts_event(leader_resolver, Instant::now());
         ep
     }
 
     fn on_change_cfg(&mut self, change: ConfigChange) {
         // Validate first.
         let mut validate_cfg = self.config.clone();
-        validate_cfg.update(change);
-        if let Err(e) = validate_cfg.validate() {
+        if let Err(e) = validate_cfg.update(change) {
+            warn!("cdc config update failed"; "error" => ?e);
+            return;
+        }
+        if let Err(e) = validate_cfg.validate(self.raftstore_v2) {
             warn!("cdc config update failed"; "error" => ?e);
             return;
         }
         let change = self.config.diff(&validate_cfg);
         info!(
             "cdc config updated";
-            "current config" => ?self.config,
+            "current_config" => ?self.config,
             "change" => ?change
         );
-        // Update the config here. The following adjustments will all use the new values.
-        self.config.update(change.clone());
+        // Update the config here. The following adjustments will all use the new
+        // values.
+        self.config.update(change.clone()).unwrap();
 
         // Maybe the cache will be lost due to smaller capacity,
         // but it is acceptable.
-        if change.get("old_value_cache_memory_quota").is_some() {
+        if change.contains_key("old_value_cache_memory_quota") {
             self.old_value_cache
                 .resize(self.config.old_value_cache_memory_quota);
         }
 
-        // Maybe the limit will be exceeded for a while after the concurrency becomes smaller,
-        // but it is acceptable.
-        if change.get("incremental_scan_concurrency").is_some() {
+        // Maybe the limit will be exceeded for a while after the concurrency becomes
+        // smaller, but it is acceptable.
+        if change.contains_key("incremental_scan_concurrency") {
             self.scan_concurrency_semaphore =
                 Arc::new(Semaphore::new(self.config.incremental_scan_concurrency))
         }
 
-        if change.get("sink_memory_quota").is_some() {
+        if change.contains_key("sink_memory_quota") {
             self.sink_memory_quota
                 .set_capacity(self.config.sink_memory_quota.0 as usize);
             CDC_SINK_CAP.set(self.sink_memory_quota.capacity() as i64);
         }
 
-        if change.get("incremental_scan_speed_limit").is_some() {
+        if change.contains_key("incremental_scan_speed_limit") {
             let new_speed_limit = if self.config.incremental_scan_speed_limit.0 > 0 {
                 self.config.incremental_scan_speed_limit.0 as f64
             } else {
@@ -490,45 +674,101 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
 
             self.scan_speed_limiter.set_speed_limit(new_speed_limit);
         }
+        if change.contains_key("incremental_fetch_speed_limit") {
+            let new_speed_limit = if self.config.incremental_fetch_speed_limit.0 > 0 {
+                self.config.incremental_fetch_speed_limit.0 as f64
+            } else {
+                f64::INFINITY
+            };
+
+            self.fetch_speed_limiter.set_speed_limit(new_speed_limit);
+        }
     }
 
     pub fn set_max_scan_batch_size(&mut self, max_scan_batch_size: usize) {
         self.max_scan_batch_size = max_scan_batch_size;
     }
 
+    fn deregister_downstream(
+        &mut self,
+        region_id: u64,
+        downstream_id: DownstreamId,
+        err: Option<Error>,
+    ) {
+        let mut delegate = match self.capture_regions.entry(region_id) {
+            HashMapEntry::Vacant(_) => return,
+            HashMapEntry::Occupied(x) => x,
+        };
+        if delegate.get_mut().unsubscribe(downstream_id, err) {
+            let observe_id = delegate.get().handle.id;
+            delegate.remove();
+            self.deregister_observe(region_id, observe_id);
+        }
+    }
+
+    fn deregister_observe(&mut self, region_id: u64, observe_id: ObserveId) {
+        let oid = self.observer.unsubscribe_region(region_id, observe_id);
+        assert!(
+            oid.is_some(),
+            "unsubscribe region {} failed, ObserveId {:?}",
+            region_id,
+            observe_id,
+        );
+    }
+
     fn on_deregister(&mut self, deregister: Deregister) {
         info!("cdc deregister"; "deregister" => ?deregister);
         fail_point!("cdc_before_handle_deregister", |_| {});
         match deregister {
-            Deregister::Downstream {
-                region_id,
-                downstream_id,
-                conn_id,
-                err,
-            } => {
-                // The downstream wants to deregister
-                let mut is_last = false;
-                if let Some(delegate) = self.capture_regions.get_mut(&region_id) {
-                    is_last = delegate.unsubscribe(downstream_id, err);
+            Deregister::Conn(conn_id) => {
+                if let Some(conn) = self.connections.remove(&conn_id) {
+                    conn.iter_downstreams(|_, region_id, downstream_id, _| {
+                        self.deregister_downstream(region_id, downstream_id, None);
+                    });
+                    CDC_CONNECTION_COUNT.dec();
+                    info!("cdc connection deregistered"; "conn_id" => ?conn_id);
                 }
+            }
+            Deregister::Request {
+                conn_id,
+                request_id,
+            } => {
                 if let Some(conn) = self.connections.get_mut(&conn_id) {
-                    if let Some(id) = conn.downstream_id(region_id) {
-                        if downstream_id == id {
-                            conn.unsubscribe(region_id);
-                        }
+                    for (region_id, downstream) in conn.unsubscribe_request(request_id) {
+                        let err = Some(Error::Other("region not found".into()));
+                        self.deregister_downstream(region_id, downstream, err);
                     }
                 }
-                if is_last {
-                    let delegate = self.capture_regions.remove(&region_id).unwrap();
-                    // Do not continue to observe the events of the region.
-                    let id = delegate.handle.id;
-                    let oid = self.observer.unsubscribe_region(region_id, id);
-                    assert!(
-                        oid.is_some(),
-                        "unsubscribe region {} failed, ObserveID {:?}",
-                        region_id,
-                        id
-                    );
+            }
+            Deregister::Region {
+                conn_id,
+                request_id,
+                region_id,
+            } => {
+                if let Some(conn) = self.connections.get_mut(&conn_id) {
+                    if let Some(downstream) = conn.unsubscribe(request_id, region_id) {
+                        let err = Some(Error::Other("region not found".into()));
+                        self.deregister_downstream(region_id, downstream, err);
+                    }
+                }
+            }
+            Deregister::Downstream {
+                conn_id,
+                request_id,
+                region_id,
+                downstream_id,
+                err,
+            } => {
+                let conn = match self.connections.get_mut(&conn_id) {
+                    Some(conn) => conn,
+                    None => return,
+                };
+                if let Some(new_downstream_id) = conn.get_downstream(request_id, region_id) {
+                    // To avoid ABA problem, we must check the unique DownstreamId.
+                    if new_downstream_id == downstream_id {
+                        conn.unsubscribe(request_id, region_id);
+                        self.deregister_downstream(region_id, downstream_id, err);
+                    }
                 }
             }
             Deregister::Delegate {
@@ -536,89 +776,71 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
                 observe_id,
                 err,
             } => {
-                // Something went wrong, deregister all downstreams of the region.
-
-                // To avoid ABA problem, we must check the unique ObserveID.
-                let need_remove = self
-                    .capture_regions
-                    .get(&region_id)
-                    .map_or(false, |d| d.handle.id == observe_id);
-                if need_remove {
-                    if let Some(mut delegate) = self.capture_regions.remove(&region_id) {
-                        delegate.stop(err);
+                let mut delegate = match self.capture_regions.entry(region_id) {
+                    HashMapEntry::Vacant(_) => return,
+                    HashMapEntry::Occupied(x) => {
+                        // To avoid ABA problem, we must check the unique ObserveId.
+                        if x.get().handle.id != observe_id {
+                            return;
+                        }
+                        x.remove()
                     }
-                    self.connections
-                        .iter_mut()
-                        .for_each(|(_, conn)| conn.unsubscribe(region_id));
+                };
+                delegate.stop(err);
+                for downstream in delegate.downstreams() {
+                    let request_id = downstream.req_id;
+                    for conn in &mut self.connections.values_mut() {
+                        conn.unsubscribe(request_id, region_id);
+                    }
                 }
-                // Do not continue to observe the events of the region.
-                let oid = self.observer.unsubscribe_region(region_id, observe_id);
-                assert_eq!(
-                    need_remove,
-                    oid.is_some(),
-                    "unsubscribe region {} failed, ObserveID {:?}",
-                    region_id,
-                    observe_id
-                );
-            }
-            Deregister::Conn(conn_id) => {
-                // The connection is closed, deregister all downstreams of the connection.
-                if let Some(conn) = self.connections.remove(&conn_id) {
-                    conn.take_downstreams().into_iter().for_each(
-                        |(region_id, (downstream_id, _))| {
-                            if let Some(delegate) = self.capture_regions.get_mut(&region_id) {
-                                delegate.unsubscribe(downstream_id, None);
-                                if delegate.downstreams().is_empty() {
-                                    let delegate = self.capture_regions.remove(&region_id).unwrap();
-                                    // Do not continue to observe the events of the region.
-                                    let id = delegate.handle.id;
-                                    let oid = self.observer.unsubscribe_region(region_id, id);
-                                    assert!(
-                                        oid.is_some(),
-                                        "unsubscribe region {} failed, ObserveID {:?}",
-                                        region_id,
-                                        id
-                                    );
-                                }
-                            }
-                        },
-                    );
-                }
+                self.deregister_observe(region_id, delegate.handle.id);
             }
         }
     }
 
-    pub fn on_register(
-        &mut self,
-        mut request: ChangeDataRequest,
-        mut downstream: Downstream,
-        conn_id: ConnID,
-        version: semver::Version,
-    ) {
-        let region_id = request.region_id;
+    pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
         let kv_api = request.get_kv_api();
         let api_version = self.api_version;
-        let downstream_id = downstream.get_id();
+        let filter_loop = downstream.filter_loop;
+
+        let region_id = request.region_id;
+        let request_id = RequestId(request.request_id);
+        let conn_id = downstream.conn_id;
+        let downstream_id = downstream.id;
         let downstream_state = downstream.get_state();
 
-        // Register must follow OpenConn, so the connection must be available.
-        let conn = self.connections.get_mut(&conn_id).unwrap();
+        // The connection can be deregistered by some internal errors. Clients will
+        // always be notified by closing the GRPC server stream, so it's OK to drop
+        // the task directly.
+        let conn = match self.connections.get_mut(&conn_id) {
+            Some(conn) => conn,
+            None => {
+                info!("cdc register region on an deregistered connection, ignore";
+                    "downstream_id" => ?downstream_id,
+                    "request_id" => ?request_id,
+                    "region_id" => region_id,
+                    "conn_id" => ?conn_id);
+                return;
+            }
+        };
         downstream.set_sink(conn.get_sink().clone());
 
-        // Check if the cluster id matches.
-        let request_cluster_id = request.get_header().get_cluster_id();
-        if version >= FeatureGate::validate_cluster_id() && self.cluster_id != request_cluster_id {
-            let mut err_event = EventError::default();
-            let mut err = ErrorClusterIdMismatch::default();
-            err.set_current(self.cluster_id);
-            err.set_request(request_cluster_id);
-            err_event.set_cluster_id_mismatch(err);
+        // Check if the cluster id matches if supported.
+        if conn.features().contains(FeatureGate::VALIDATE_CLUSTER_ID) {
+            let request_cluster_id = request.get_header().get_cluster_id();
+            if self.cluster_id != request_cluster_id {
+                let mut err_event = EventError::default();
+                let mut err = ErrorClusterIdMismatch::default();
+                err.set_current(self.cluster_id);
+                err.set_request(request_cluster_id);
+                err_event.set_cluster_id_mismatch(err);
 
-            let _ = downstream.sink_error_event(region_id, err_event);
-            return;
+                let _ = downstream.sink_error_event(region_id, err_event);
+                return;
+            }
         }
 
-        if !FeatureGate::validate_kv_api(kv_api, api_version) {
+        if !validate_kv_api(kv_api, api_version) {
             error!("cdc RawKv is supported by api-version 2 only. TxnKv is not supported now.");
             let mut err_event = EventError::default();
             let mut err = ErrorCompatibility::default();
@@ -629,35 +851,52 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             return;
         }
 
-        let txn_extra_op = match self.store_meta.lock().unwrap().readers.get(&region_id) {
-            Some(reader) => reader.txn_extra_op.clone(),
-            None => {
-                error!("cdc register for a not found region"; "region_id" => region_id);
-                let _ = downstream.sink_region_not_found(region_id);
-                return;
-            }
-        };
-
-        // TODO: Add a new task to close incompatible features.
-        if let Some(e) = conn.check_version_and_set_feature(version) {
-            // The downstream has not registered yet, send error right away.
+        let scan_task_counter = self.scan_task_counter.clone();
+        let scan_task_count = scan_task_counter.fetch_add(1, Ordering::Relaxed);
+        let release_scan_task_counter = tikv_util::DeferContext::new(move || {
+            scan_task_counter.fetch_sub(1, Ordering::Relaxed);
+        });
+        if scan_task_count >= self.config.incremental_scan_concurrency_limit as isize {
+            debug!("cdc rejects registration, too many scan tasks";
+                "incremental_scan_concurrency_limit" => self.config.incremental_scan_concurrency_limit,
+                "scan_task_count" => scan_task_count,
+                "request_id" => ?request_id,
+                "region_id" => region_id,
+                "conn_id" => ?conn_id,
+            );
+            // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
+            // TiKV needs to reject and return error immediately.
             let mut err_event = EventError::default();
-            err_event.set_compatibility(e);
+            err_event.mut_server_is_busy().reason = "too many pending incremental scans".to_owned();
             let _ = downstream.sink_error_event(region_id, err_event);
             return;
         }
 
-        if !conn.subscribe(region_id, downstream_id, downstream_state) {
+        let txn_extra_op = match self.store_meta.lock().unwrap().reader(region_id) {
+            Some(reader) => reader.txn_extra_op.clone(),
+            None => {
+                warn!("cdc register for a not found region"; "region_id" => region_id);
+                let mut err_event = EventError::default();
+                err_event.mut_region_not_found().region_id = region_id;
+                let _ = downstream.sink_error_event(region_id, err_event);
+                return;
+            }
+        };
+
+        if conn
+            .subscribe(request_id, region_id, downstream_id, downstream_state)
+            .is_some()
+        {
             let mut err_event = EventError::default();
             let mut err = ErrorDuplicateRequest::default();
             err.set_region_id(region_id);
             err_event.set_duplicate_request(err);
             let _ = downstream.sink_error_event(region_id, err_event);
             error!("cdc duplicate register";
+                "downstream_id" => ?downstream_id,
+                "request_id" => ?request_id,
                 "region_id" => region_id,
-                "conn_id" => ?conn_id,
-                "req_id" => request.get_request_id(),
-                "downstream_id" => ?downstream_id);
+                "conn_id" => ?conn_id);
             return;
         }
 
@@ -666,33 +905,33 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             HashMapEntry::Occupied(e) => e.into_mut(),
             HashMapEntry::Vacant(e) => {
                 is_new_delegate = true;
-                e.insert(Delegate::new(region_id, txn_extra_op))
+                e.insert(Delegate::new(
+                    region_id,
+                    self.sink_memory_quota.clone(),
+                    txn_extra_op,
+                ))
             }
         };
 
         let observe_id = delegate.handle.id;
         info!("cdc register region";
-            "region_id" => region_id,
-            "conn_id" => ?conn.get_id(),
-            "req_id" => request.get_request_id(),
             "observe_id" => ?observe_id,
-            "downstream_id" => ?downstream_id);
+            "downstream_id" => ?downstream_id,
+            "request_id" => ?request_id,
+            "region_id" => region_id,
+            "conn_id" => ?conn_id);
 
+        let observed_range = downstream.observed_range.clone();
         let downstream_state = downstream.get_state();
-        let checkpoint_ts = request.checkpoint_ts;
         let sched = self.scheduler.clone();
+        let scan_truncated = downstream.scan_truncated.clone();
 
-        // Now resolver is only used by tidb downstream.
-        // Resolver is created when the first tidb cdc request arrive.
-        let is_build_resolver = kv_api == ChangeDataRequestKvApi::TiDb && !delegate.has_resolver();
-
-        let downstream_ = downstream.clone();
-        if let Err(err) = delegate.subscribe(downstream) {
+        if let Err((err, downstream)) = delegate.subscribe(downstream) {
             let error_event = err.into_error_event(region_id);
-            let _ = downstream_.sink_error_event(region_id, error_event);
-            conn.unsubscribe(request.get_region_id());
+            let _ = downstream.sink_error_event(region_id, error_event);
+            conn.unsubscribe(request_id, region_id);
             if is_new_delegate {
-                self.capture_regions.remove(&request.get_region_id());
+                self.capture_regions.remove(&region_id);
             }
             return;
         }
@@ -702,58 +941,66 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             let old_observe_id = self.observer.subscribe_region(region_id, observe_id);
             assert!(
                 old_observe_id.is_none(),
-                "region {} must not be observed twice, old ObserveID {:?}, new ObserveID {:?}",
+                "region {} must not be observed twice, old ObserveId {:?}, new ObserveId {:?}",
                 region_id,
                 old_observe_id,
                 observe_id
             );
         };
 
-        let change_cmd = ChangeObserver::from_cdc(region_id, delegate.handle.clone());
-
-        let region_epoch = request.take_region_epoch();
         let mut init = Initializer {
-            engine: self.engine.clone(),
-            sched,
             region_id,
-            region_epoch,
             conn_id,
+            request_id,
+            checkpoint_ts: request.checkpoint_ts.into(),
+            region_epoch: request.take_region_epoch(),
+
+            build_resolver: Arc::new(Default::default()),
+            observed_range,
+            observe_handle: delegate.handle.clone(),
             downstream_id,
-            sink: conn.get_sink().clone(),
-            request_id: request.get_request_id(),
             downstream_state,
-            speed_limiter: self.scan_speed_limiter.clone(),
+            scan_truncated,
+
+            tablet: self.tablets.get(region_id).map(|t| t.into_owned()),
+            sched,
+            sink: conn.get_sink().clone(),
+            concurrency_semaphore: self.scan_concurrency_semaphore.clone(),
+
+            scan_speed_limiter: self.scan_speed_limiter.clone(),
+            fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
-            observe_id,
-            checkpoint_ts: checkpoint_ts.into(),
-            build_resolver: is_build_resolver,
+
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             kv_api,
+            filter_loop,
         };
 
-        let raft_router = self.raft_router.clone();
-        let concurrency_semaphore = self.scan_concurrency_semaphore.clone();
+        let cdc_handle = self.cdc_handle.clone();
         self.workers.spawn(async move {
             CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
-            match init
-                .initialize(change_cmd, raft_router, concurrency_semaphore)
-                .await
-            {
+            match init.initialize(cdc_handle).await {
                 Ok(()) => {
                     CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
                 }
                 Err(e) => {
                     CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-                    error!("cdc initialize fail: {}", e; "region_id" => region_id);
+                    warn!(
+                        "cdc initialize fail: {}", e; "region_id" => region_id,
+                        "conn_id" => ?init.conn_id, "request_id" => ?init.request_id,
+                    );
                     init.deregister_downstream(e)
                 }
             }
+            drop(release_scan_task_counter);
         });
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
+        let size = multi.iter().map(|b| b.size()).sum();
+        self.sink_memory_quota.free(size);
         let mut statistics = Statistics::default();
         for batch in multi {
             let region_id = batch.region_id;
@@ -769,7 +1016,7 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
-                    assert!(delegate.has_failed());
+                    delegate.mark_failed();
                     // Delegate has error, deregister the delegate.
                     deregister = Some(Deregister::Delegate {
                         region_id,
@@ -785,400 +1032,291 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
         flush_oldvalue_stats(&statistics, TAG_DELTA_CHANGE);
     }
 
-    fn on_region_ready(&mut self, observe_id: ObserveID, resolver: Resolver, region: Region) {
+    fn finish_scan_locks(
+        &mut self,
+        observe_id: ObserveId,
+        region: Region,
+        locks: BTreeMap<Key, MiniLock>,
+    ) {
         let region_id = region.get_id();
-        let mut failed_downstreams = Vec::new();
-        if let Some(delegate) = self.capture_regions.get_mut(&region_id) {
-            if delegate.handle.id == observe_id {
-                let region_id = delegate.region_id;
-                for (downstream, e) in delegate.on_region_ready(resolver, region) {
-                    failed_downstreams.push(Deregister::Downstream {
+        match self.capture_regions.get_mut(&region_id) {
+            None => {
+                debug!("cdc region not found on region ready (finish scan locks)";
+                    "region_id" => region.get_id());
+            }
+            Some(delegate) => {
+                if delegate.handle.id != observe_id {
+                    debug!("cdc stale region ready";
+                        "region_id" => region.get_id(),
+                        "observe_id" => ?observe_id,
+                        "current_id" => ?delegate.handle.id);
+                    return;
+                }
+                match delegate.finish_scan_locks(region, locks) {
+                    Ok(fails) => {
+                        let mut deregisters = Vec::new();
+                        for (downstream, e) in fails {
+                            deregisters.push(Deregister::Downstream {
+                                conn_id: downstream.conn_id,
+                                request_id: downstream.req_id,
+                                region_id,
+                                downstream_id: downstream.id,
+                                err: Some(e),
+                            });
+                        }
+                        // Deregister downstreams if there is any downstream fails to subscribe.
+                        for deregister in deregisters {
+                            self.on_deregister(deregister);
+                        }
+                    }
+                    Err(e) => self.on_deregister(Deregister::Delegate {
                         region_id,
-                        downstream_id: downstream.get_id(),
-                        conn_id: downstream.get_conn_id(),
-                        err: Some(e),
-                    });
+                        observe_id,
+                        err: e,
+                    }),
                 }
-            } else {
-                debug!("cdc stale region ready";
-                    "region_id" => region.get_id(),
-                    "observe_id" => ?observe_id,
-                    "current_id" => ?delegate.handle.id);
             }
-        } else {
-            debug!("cdc region not found on region ready (finish building resolver)";
-                "region_id" => region.get_id());
-        }
-
-        // Deregister downstreams if there is any downstream fails to subscribe.
-        for deregister in failed_downstreams {
-            self.on_deregister(deregister);
         }
     }
 
-    fn on_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp) {
-        // Reset resolved_regions to empty.
-        let resolved_regions = &mut self.resolved_region_heap;
-        resolved_regions.clear();
+    fn on_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) {
+        self.current_ts = current_ts;
+        self.min_resolved_ts = current_ts;
 
-        let total_region_count = regions.len();
-        self.min_resolved_ts = TimeStamp::max();
-        let mut advance_ok = 0;
-        let mut advance_failed_none = 0;
-        let mut advance_failed_same = 0;
-        let mut advance_failed_stale = 0;
+        let mut advance = Advance::default();
         for region_id in regions {
-            if let Some(delegate) = self.capture_regions.get_mut(&region_id) {
-                let old_resolved_ts = delegate
-                    .resolver
-                    .as_ref()
-                    .map_or(TimeStamp::zero(), |r| r.resolved_ts());
-                if old_resolved_ts > min_ts {
-                    advance_failed_stale += 1;
-                }
-                if let Some(resolved_ts) = delegate.on_min_ts(min_ts) {
-                    if resolved_ts < self.min_resolved_ts {
-                        self.min_resolved_ts = resolved_ts;
-                        self.min_ts_region_id = region_id;
-                    }
-                    resolved_regions.push(region_id, resolved_ts);
-
-                    if resolved_ts == old_resolved_ts {
-                        advance_failed_same += 1;
-                    } else {
-                        advance_ok += 1;
-                    }
-                } else {
-                    advance_failed_none += 1;
-                }
+            if let Some(d) = self.capture_regions.get_mut(&region_id) {
+                d.on_min_ts(min_ts, current_ts, &self.connections, &mut advance);
             }
         }
-        let lag_millis = min_ts
-            .physical()
-            .saturating_sub(self.min_resolved_ts.physical());
-        if Duration::from_millis(lag_millis) > WARN_RESOLVED_TS_LAG_THRESHOLD {
-            self.warn_resolved_ts_repeat_count += 1;
-            if self.warn_resolved_ts_repeat_count >= WARN_RESOLVED_TS_COUNT_THRESHOLD {
-                self.warn_resolved_ts_repeat_count = 0;
-                warn!("cdc resolved ts lag too large";
-                    "min_resolved_ts" => self.min_resolved_ts,
-                    "min_ts_region_id" => self.min_ts_region_id,
-                    "min_ts" => min_ts,
-                    "ok" => advance_ok,
-                    "none" => advance_failed_none,
-                    "stale" => advance_failed_stale,
-                    "same" => advance_failed_same);
-            }
-        }
-        self.resolved_region_count = resolved_regions.heap.len();
-        self.unresolved_region_count = total_region_count - self.resolved_region_count;
 
-        // Separate broadcasting outlier regions and normal regions,
-        // so 1) downstreams know where they should send resolve lock requests,
-        // and 2) resolved ts of normal regions does not fallback.
-        //
-        // Max number of outliers, in most cases, only a few regions are outliers.
-        // TODO: figure out how to avoid create hashset every time, saving some CPU.
-        let max_outlier_count = 32;
-        let (outlier_min_resolved_ts, outlier_regions) = resolved_regions.pop(max_outlier_count);
-        let (normal_min_resolved_ts, normal_regions) = resolved_regions.to_hash_set();
-        self.broadcast_resolved_ts(outlier_min_resolved_ts, outlier_regions);
-        self.broadcast_resolved_ts(normal_min_resolved_ts, normal_regions);
+        self.resolved_region_count = advance.scan_finished;
+        self.unresolved_region_count = advance.blocked_on_scan;
+        advance.emit_resolved_ts(&self.connections);
+        self.min_resolved_ts = advance.min_resolved_ts.into();
+        self.min_ts_region_id = advance.min_ts_region_id;
     }
 
-    fn broadcast_resolved_ts(&self, min_resolved_ts: TimeStamp, regions: HashSet<u64>) {
-        let min_resolved_ts = min_resolved_ts.into_inner();
-        let send_cdc_event = |regions: &HashSet<u64>, min_resolved_ts: u64, conn: &Conn| {
-            let downstream_regions = conn.get_downstreams();
-            let mut resolved_ts = ResolvedTs::default();
-            resolved_ts.ts = min_resolved_ts;
-            resolved_ts.regions = Vec::with_capacity(downstream_regions.len());
-            // Only send region ids that are captured by the connection.
-            for (region_id, (_, downstream_state)) in conn.get_downstreams() {
-                if regions.contains(region_id) && downstream_state.load().ready_for_advancing_ts() {
-                    resolved_ts.regions.push(*region_id);
-                }
-            }
-            if resolved_ts.regions.is_empty() {
-                // Skip empty resolved ts message.
-                return;
-            }
-            // No need force send, as resolved ts messages is sent regularly.
-            // And errors can be ignored.
-            let force_send = false;
-            match conn
-                .get_sink()
-                .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), force_send)
-            {
-                Ok(_) => (),
-                Err(SendError::Disconnected) => {
-                    debug!("cdc send event failed, disconnected";
-                        "conn_id" => ?conn.get_id(), "downstream" => ?conn.get_peer());
-                }
-                Err(SendError::Full) | Err(SendError::Congested) => {
-                    info!("cdc send event failed, full";
-                        "conn_id" => ?conn.get_id(), "downstream" => ?conn.get_peer());
-                }
-            }
-        };
-        for conn in self.connections.values() {
-            let features = if let Some(features) = conn.get_feature() {
-                features
-            } else {
-                // None means there is no downstream registered yet.
-                continue;
-            };
-
-            if features.contains(FeatureGate::BATCH_RESOLVED_TS) {
-                send_cdc_event(&regions, min_resolved_ts, conn);
-            } else {
-                // Fallback to previous non-batch resolved ts event.
-                for region_id in &regions {
-                    self.broadcast_resolved_ts_compact(*region_id, min_resolved_ts, conn);
-                }
-            }
-        }
-    }
-
-    fn broadcast_resolved_ts_compact(&self, region_id: u64, resolved_ts: u64, conn: &Conn) {
-        let downstream_id = match conn.downstream_id(region_id) {
-            Some(downstream_id) => downstream_id,
-            // No such region registers in the connection.
-            None => {
-                debug!("cdc send resolved ts failed, no region downstream id found";
-                    "region_id" => region_id);
-                return;
-            }
-        };
-        let delegate = match self.capture_regions.get(&region_id) {
-            Some(delegate) => delegate,
-            // No such region registers in the endpoint.
-            None => {
-                info!("cdc send resolved ts failed, no region delegate found";
-                    "region_id" => region_id, "downstream_id" => ?downstream_id);
-                return;
-            }
-        };
-        let downstream = match delegate.downstream(downstream_id) {
-            Some(downstream) => downstream,
-            // No such downstream registers in the delegate.
-            None => {
-                info!("cdc send resolved ts failed, no region downstream found";
-                    "region_id" => region_id, "downstream_id" => ?downstream_id);
-                return;
-            }
-        };
-        if !downstream.get_state().load().ready_for_advancing_ts() {
-            // Only send resolved timestamp if the downstream is ready.
-            return;
-        }
-        let resolved_ts_event = Event {
-            region_id,
-            event: Some(Event_oneof_event::ResolvedTs(resolved_ts)),
-            ..Default::default()
-        };
-        // No need force send, as resolved ts messages is sent regularly.
-        // And errors can be ignored.
-        let force_send = false;
-        let _ = downstream.sink_event(resolved_ts_event, force_send);
-    }
-
-    fn register_min_ts_event(&self) {
-        let timeout = self.timer.delay(self.config.min_ts_interval.0);
+    fn register_min_ts_event(&self, mut leader_resolver: LeadershipResolver, event_time: Instant) {
+        // Try to keep advance resolved ts every `min_ts_interval`, thus
+        // the actual wait interval = `min_ts_interval` - the last register min_ts event
+        // time.
+        let interval = self
+            .config
+            .min_ts_interval
+            .0
+            .checked_sub(event_time.saturating_elapsed());
+        let timeout = self.timer.delay(interval.unwrap_or_default());
         let pd_client = self.pd_client.clone();
         let scheduler = self.scheduler.clone();
-        let raft_router = self.raft_router.clone();
-        let regions: Vec<(u64, ObserveID)> = self
-            .capture_regions
-            .iter()
-            .map(|(region_id, delegate)| (*region_id, delegate.handle.id))
-            .collect();
+        let cdc_handle = self.cdc_handle.clone();
+        let regions: Vec<u64> = self.capture_regions.keys().copied().collect();
         let cm: ConcurrencyManager = self.concurrency_manager.clone();
-        let env = self.env.clone();
-        let security_mgr = self.security_mgr.clone();
-        let store_meta = self.store_meta.clone();
-        let tikv_clients = self.tikv_clients.clone();
         let hibernate_regions_compatible = self.config.hibernate_regions_compatible;
-        let region_read_progress = self.region_read_progress.clone();
+        let causal_ts_provider = self.causal_ts_provider.clone();
+        // We use channel to deliver leader_resolver in async block.
+        let (leader_resolver_tx, leader_resolver_rx) = bounded(1);
+        let advance_ts_interval = self.resolved_ts_config.advance_ts_interval.0;
 
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_tso().await.unwrap_or_default();
+            let min_ts_pd = match causal_ts_provider {
+                // TiKV API v2 is enabled when causal_ts_provider is Some.
+                // In this scenario, get TSO from causal_ts_provider to make sure that
+                // RawKV write requests will get larger TSO after this point.
+                // RawKV CDC's resolved_ts is guaranteed by ConcurrencyManager::global_min_lock_ts,
+                // which lock flying keys's ts in raw put and delete interfaces in `Storage`.
+                Some(provider) => provider.async_get_ts().await.unwrap_or_default(),
+                None => pd_client.get_tso().await.unwrap_or_default(),
+            };
             let mut min_ts = min_ts_pd;
-            let mut min_ts_min_lock = min_ts_pd;
 
-            // Sync with concurrency manager so that it can work correctly when optimizations
-            // like async commit is enabled.
-            // Note: This step must be done before scheduling `Task::MinTS` task, and the
-            // resolver must be checked in or after `Task::MinTS`' execution.
-            cm.update_max_ts(min_ts);
+            // Sync with concurrency manager so that it can work correctly when
+            // optimizations like async commit is enabled.
+            // Note: This step must be done before scheduling `Task::MinTs` task, and the
+            // resolver must be checked in or after `Task::MinTs`' execution.
+            cm.update_max_ts(min_ts, "cdc").unwrap();
             if let Some(min_mem_lock_ts) = cm.global_min_lock_ts() {
                 if min_mem_lock_ts < min_ts {
                     min_ts = min_mem_lock_ts;
                 }
-                min_ts_min_lock = min_mem_lock_ts;
             }
 
-            match scheduler.schedule(Task::RegisterMinTsEvent) {
-                Ok(_) | Err(ScheduleError::Stopped(_)) => (),
-                // Must schedule `RegisterMinTsEvent` event otherwise resolved ts can not
-                // advance normally.
-                Err(err) => panic!("failed to regiester min ts event, error: {:?}", err),
-            }
+            let slow_timer = SlowTimer::default();
+            defer!({
+                slow_log!(T slow_timer, "cdc resolve region leadership");
+                if let Ok(leader_resolver) = leader_resolver_rx.try_recv() {
+                    match scheduler.schedule(Task::RegisterMinTsEvent {
+                        leader_resolver,
+                        event_time: Instant::now(),
+                    }) {
+                        Ok(_) | Err(ScheduleError::Stopped(_)) => (),
+                        // Must schedule `RegisterMinTsEvent` event otherwise resolved ts can not
+                        // advance normally.
+                        Err(err) => panic!("failed to register min ts event, error: {:?}", err),
+                    }
+                } else {
+                    // During shutdown, tso runtime drops future immediately,
+                    // leader_resolver may be lost when this future drops before
+                    // delivering leader_resolver.
+                    warn!("cdc leader resolver is lost, are we shutdown?");
+                }
+            });
 
+            // Check region peer leadership, make sure they are leaders.
             let gate = pd_client.feature_gate();
-
             let regions =
                 if hibernate_regions_compatible && gate.can_enable(FEATURE_RESOLVED_TS_STORE) {
                     CDC_RESOLVED_TS_ADVANCE_METHOD.set(1);
-                    let regions = regions
-                        .into_iter()
-                        .map(|(region_id, _)| region_id)
-                        .collect();
-                    resolved_ts::region_resolved_ts_store(
-                        regions,
-                        store_meta,
-                        region_read_progress,
-                        pd_client,
-                        security_mgr,
-                        env,
-                        tikv_clients,
-                        min_ts,
-                    )
-                    .await
+                    leader_resolver
+                        .resolve(regions, min_ts, Some(advance_ts_interval))
+                        .await
                 } else {
                     CDC_RESOLVED_TS_ADVANCE_METHOD.set(0);
-                    Self::region_resolved_ts_raft(regions, &scheduler, raft_router, min_ts).await
+                    resolve_by_raft(regions, min_ts, cdc_handle).await
                 };
+            leader_resolver_tx.send(leader_resolver).unwrap();
 
             if !regions.is_empty() {
-                match scheduler.schedule(Task::MinTS { regions, min_ts }) {
+                match scheduler.schedule(Task::MinTs {
+                    regions,
+                    min_ts,
+                    current_ts: min_ts_pd,
+                }) {
                     Ok(_) | Err(ScheduleError::Stopped(_)) => (),
-                    // Must schedule `RegisterMinTsEvent` event otherwise resolved ts can not
+                    // Must schedule `MinTS` event otherwise resolved ts can not
                     // advance normally.
-                    Err(err) => panic!("failed to schedule min ts event, error: {:?}", err),
+                    Err(err) => panic!("cdc failed to schedule min ts event, error: {:?}", err),
                 }
-            }
-            let lag_millis = min_ts_pd.physical().saturating_sub(min_ts.physical());
-            if Duration::from_millis(lag_millis) > WARN_RESOLVED_TS_LAG_THRESHOLD {
-                // TODO: Suppress repeat logs by using WARN_RESOLVED_TS_COUNT_THRESHOLD.
-                info!("cdc min_ts lag too large";
-                    "min_ts" => min_ts, "min_ts_pd" => min_ts_pd,
-                    "min_ts_min_lock" => min_ts_min_lock);
             }
         };
         self.tso_worker.spawn(fut);
     }
 
-    async fn region_resolved_ts_raft(
-        regions: Vec<(u64, ObserveID)>,
-        scheduler: &Scheduler<Task>,
-        raft_router: T,
-        min_ts: TimeStamp,
-    ) -> Vec<u64> {
-        // TODO: send a message to raftstore would consume too much cpu time,
-        // try to handle it outside raftstore.
-        let regions: Vec<_> = regions
-            .iter()
-            .copied()
-            .map(|(region_id, observe_id)| {
-                let scheduler_clone = scheduler.clone();
-                let raft_router_clone = raft_router.clone();
-                async move {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    if let Err(e) = raft_router_clone.significant_send(
-                        region_id,
-                        SignificantMsg::LeaderCallback(Callback::Read(Box::new(move |resp| {
-                            let resp = if resp.response.get_header().has_error() {
-                                None
-                            } else {
-                                Some(region_id)
-                            };
-                            if tx.send(resp).is_err() {
-                                error!("cdc send tso response failed"; "region_id" => region_id);
-                            }
-                        }))),
-                    ) {
-                        warn!("cdc send LeaderCallback failed"; "err" => ?e, "min_ts" => min_ts);
-                        let deregister = Deregister::Delegate {
-                            observe_id,
-                            region_id,
-                            err: Error::request(e.into()),
-                        };
-                        if let Err(e) = scheduler_clone.schedule(Task::Deregister(deregister)) {
-                            error!("cdc schedule cdc task failed"; "error" => ?e);
-                        }
-                        return None;
-                    }
-                    rx.await.unwrap_or(None)
-                }
-            })
-            .collect();
-        let resps = futures::future::join_all(regions).await;
-        resps.into_iter().flatten().collect::<Vec<u64>>()
+    fn on_open_conn(&mut self, conn: Conn) {
+        if self.connections.insert(conn.get_id(), conn).is_none() {
+            CDC_CONNECTION_COUNT.inc();
+        }
     }
 
-    fn on_open_conn(&mut self, conn: Conn) {
-        self.connections.insert(conn.get_id(), conn);
+    fn on_set_conn_version(
+        &mut self,
+        conn_id: ConnId,
+        version: semver::Version,
+        explicit_features: Vec<&'static str>,
+    ) {
+        let conn = self.connections.get_mut(&conn_id).unwrap();
+        conn.check_version_and_set_feature(version, explicit_features);
     }
 }
 
-impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Runnable for Endpoint<T, E> {
+impl<T: 'static + CdcHandle<E>, E: KvEngine, S: StoreRegionMeta + Send> Runnable
+    for Endpoint<T, E, S>
+{
     type Task = Task;
 
     fn run(&mut self, task: Task) {
         debug!("cdc run task"; "task" => %task);
 
         match task {
-            Task::MinTS { regions, min_ts } => self.on_min_ts(regions, min_ts),
+            Task::MinTs {
+                regions,
+                min_ts,
+                current_ts,
+            } => self.on_min_ts(regions, min_ts, current_ts),
             Task::Register {
                 request,
                 downstream,
-                conn_id,
-                version,
-            } => self.on_register(request, downstream, conn_id, version),
-            Task::ResolverReady {
+            } => self.on_register(request, downstream),
+            Task::FinishScanLocks {
                 observe_id,
-                resolver,
                 region,
-            } => self.on_region_ready(observe_id, resolver, region),
+                locks,
+            } => self.finish_scan_locks(observe_id, region, locks),
             Task::Deregister(deregister) => self.on_deregister(deregister),
             Task::MultiBatch {
                 multi,
                 old_value_cb,
             } => self.on_multi_batch(multi, old_value_cb),
             Task::OpenConn { conn } => self.on_open_conn(conn),
-            Task::RegisterMinTsEvent => self.register_min_ts_event(),
+            Task::SetConnVersion {
+                conn_id,
+                version,
+                explicit_features,
+            } => {
+                self.on_set_conn_version(conn_id, version, explicit_features);
+            }
+            Task::RegisterMinTsEvent {
+                leader_resolver,
+                event_time,
+            } => self.register_min_ts_event(leader_resolver, event_time),
             Task::InitDownstream {
+                conn_id,
                 region_id,
+                request_id,
+                observe_id,
                 downstream_id,
                 downstream_state,
-                sink,
+                build_resolver,
                 incremental_scan_barrier,
                 cb,
             } => {
-                if let Err(e) = sink.unbounded_send(incremental_scan_barrier, true) {
-                    error!("cdc failed to schedule barrier for delta before delta scan";
-                        "region_id" => region_id,
-                        "error" => ?e);
+                // `InitDownstream` is queued asynchronously. When it runs, the
+                // delegate or downstream may already have been removed by a
+                // stale observe generation, connection teardown, or region error.
+                // early return dropping `cb` cancels the paired oneshot receiver and wakes
+                // `Initializer::initialize` with an error.
+                let delegate = match self.capture_regions.get_mut(&region_id) {
+                    Some(delegate) if delegate.handle.id == observe_id => delegate,
+                    _ => return,
+                };
+                if delegate.init_lock_tracker() {
+                    build_resolver.store(true, Ordering::Release);
+                }
+
+                // The downstream may still exist but no longer be uninitialized before this
+                // queued task runs.
+                if downstream_state.load() != DownstreamState::Uninitialized {
                     return;
                 }
-                if on_init_downstream(&downstream_state) {
-                    info!("cdc downstream starts to initialize";
-                        "region_id" => region_id,
-                        "downstream_id" => ?downstream_id);
-                } else {
-                    warn!("cdc downstream fails to initialize";
-                        "region_id" => region_id,
-                        "downstream_id" => ?downstream_id);
+                let downstream = match delegate.downstream(downstream_id) {
+                    Some(d) => d,
+                    None => return,
+                };
+                if let Err(e) = downstream.sink_barrier(incremental_scan_barrier) {
+                    warn!("cdc failed to schedule barrier for delta before delta scan";
+                            "error" => ?e,
+                            "observe_id" => ?observe_id,
+                            "downstream_id" => ?downstream_id,
+                            "request_id" => ?request_id,
+                            "region_id" => region_id,
+                            "conn_id" => ?conn_id);
+                    return;
                 }
+                if !on_init_downstream(&downstream_state) {
+                    warn!("cdc downstream fails to initialize: canceled";
+                            "observe_id" => ?observe_id,
+                            "downstream_id" => ?downstream_id,
+                            "request_id" => ?request_id,
+                            "region_id" => region_id,
+                            "conn_id" => ?conn_id);
+                    return;
+                }
+                info!("cdc downstream starts to initialize";
+                        "observe_id" => ?observe_id,
+                        "downstream_id" => ?downstream_id,
+                        "request_id" => ?request_id,
+                        "region_id" => region_id,
+                        "conn_id" => ?conn_id);
                 cb();
             }
             Task::TxnExtra(txn_extra) => {
+                let size = txn_extra.size();
                 for (k, v) in txn_extra.old_values {
                     self.old_value_cache.insert(k, v);
                 }
+                self.sink_memory_quota.free(size);
             }
             Task::Validate(validate) => match validate {
                 Validate::Region(region_id, validate) => {
@@ -1187,20 +1325,20 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Runnable for Endpoint<T, E> {
                 Validate::OldValueCache(validate) => {
                     validate(&self.old_value_cache);
                 }
+                Validate::UnresolvedRegion(validate) => {
+                    validate(self.unresolved_region_count);
+                }
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
         }
     }
 }
 
-impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> RunnableWithTimer for Endpoint<T, E> {
+impl<T: 'static + CdcHandle<E>, E: KvEngine, S: StoreRegionMeta + Send> RunnableWithTimer
+    for Endpoint<T, E, S>
+{
     fn on_timeout(&mut self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.scheduler.pending_tasks() as _);
-
-        // Reclaim resolved_region_heap memory.
-        self.resolved_region_heap
-            .reset_and_shrink_to(self.capture_regions.len());
-
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["unresolved"])
@@ -1208,11 +1346,24 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> RunnableWithTimer for Endpoin
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["resolved"])
             .set(self.resolved_region_count as _);
+
         if self.min_resolved_ts != TimeStamp::max() {
             CDC_MIN_RESOLVED_TS_REGION.set(self.min_ts_region_id as i64);
             CDC_MIN_RESOLVED_TS.set(self.min_resolved_ts.physical() as i64);
+            CDC_MIN_RESOLVED_TS_LAG.set(
+                self.current_ts
+                    .physical()
+                    .saturating_sub(self.min_resolved_ts.physical()) as i64,
+            );
+            CDC_RESOLVED_TS_GAP_HISTOGRAM.observe(
+                self.current_ts
+                    .physical()
+                    .saturating_sub(self.min_resolved_ts.physical()) as f64
+                    / 1000f64,
+            );
         }
         self.min_resolved_ts = TimeStamp::max();
+        self.current_ts = TimeStamp::max();
         self.min_ts_region_id = 0;
 
         self.old_value_cache.flush_metrics();
@@ -1227,18 +1378,30 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> RunnableWithTimer for Endpoin
 
 pub struct CdcTxnExtraScheduler {
     scheduler: Scheduler<Task>,
+    memory_quota: Arc<MemoryQuota>,
 }
 
 impl CdcTxnExtraScheduler {
-    pub fn new(scheduler: Scheduler<Task>) -> CdcTxnExtraScheduler {
-        CdcTxnExtraScheduler { scheduler }
+    pub fn new(scheduler: Scheduler<Task>, memory_quota: Arc<MemoryQuota>) -> CdcTxnExtraScheduler {
+        CdcTxnExtraScheduler {
+            scheduler,
+            memory_quota,
+        }
     }
 }
 
 impl TxnExtraScheduler for CdcTxnExtraScheduler {
     fn schedule(&self, txn_extra: TxnExtra) {
+        let size = txn_extra.size();
+        if let Err(e) = self.memory_quota.alloc(size) {
+            CDC_DROP_TXN_EXTRA_TASKS_COUNT.inc();
+            debug!("cdc schedule txn extra failed on alloc memory quota";
+                "error" => ?e,
+                "in_use" => self.memory_quota.in_use());
+            return;
+        }
         if let Err(e) = self.scheduler.schedule(Task::TxnExtra(txn_extra)) {
-            error!("cdc schedule txn extra failed"; "err" => ?e);
+            error!("cdc schedule txn extra failed"; "error" => ?e);
         }
     }
 }
@@ -1248,40 +1411,91 @@ mod tests {
     use std::ops::{Deref, DerefMut};
 
     use engine_rocks::RocksEngine;
+    use futures::executor::block_on;
     use kvproto::{
         cdcpb::{ChangeDataRequestKvApi, Header},
         errorpb::Error as ErrorHeader,
+        raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, Request},
     };
     use raftstore::{
+        coprocessor::{Cmd, ObserveLevel},
         errors::{DiscardReason, Error as RaftStoreError},
-        store::{msg::CasualMessage, PeerMsg, ReadDelegate},
+        router::{CdcRaftRouter, RaftStoreRouter},
+        store::{PeerMsg, ReadDelegate, fsm::StoreMeta, msg::CasualMessage},
     };
-    use test_raftstore::{MockRaftStoreRouter, TestPdClient};
+    use test_pd_client::TestPdClient;
+    use test_raftstore::MockRaftStoreRouter;
     use tikv::{
         server::DEFAULT_CLUSTER_ID,
-        storage::{kv::Engine, TestEngineBuilder},
+        storage::{TestEngineBuilder, kv::Engine},
     };
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
-        worker::{dummy_scheduler, ReceiverWrapper},
+        worker::{ReceiverWrapper, dummy_scheduler},
     };
+    use txn_types::{Lock, LockType};
 
     use super::*;
-    use crate::{channel, recv_timeout};
+    use crate::{
+        channel,
+        delegate::{ObservedRange, post_init_downstream},
+        recv_timeout,
+    };
+
+    fn set_conn_version_task(conn_id: ConnId, version: semver::Version) -> Task {
+        Task::SetConnVersion {
+            conn_id,
+            version,
+            explicit_features: vec![],
+        }
+    }
+
+    fn lock_multibatch(region_id: u64, observe_id: ObserveId) -> CmdBatch {
+        let key = Key::from_raw(b"key").into_encoded();
+        let mut put = PutRequest::default();
+        put.key = key.clone();
+        put.cf = "lock".to_owned();
+        put.value = Lock::new(
+            LockType::Put,
+            key,
+            1.into(),
+            10,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+            false,
+        )
+        .to_bytes();
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.set_put(put);
+        let mut raft_request = RaftCmdRequest::default();
+        raft_request.mut_requests().push(request);
+        CmdBatch {
+            level: ObserveLevel::All,
+            cdc_id: observe_id,
+            rts_id: ObserveId::default(),
+            pitr_id: ObserveId::default(),
+            region_id,
+            cmds: vec![Cmd::new(1, 1, raft_request, Default::default())],
+        }
+    }
 
     struct TestEndpointSuite {
         // The order must ensure `endpoint` be dropped before other fields.
-        endpoint: Endpoint<MockRaftStoreRouter, RocksEngine>,
-        raft_router: MockRaftStoreRouter,
+        endpoint: Endpoint<CdcRaftRouter<MockRaftStoreRouter>, RocksEngine, StoreMeta>,
+        cdc_handle: CdcRaftRouter<MockRaftStoreRouter>,
         task_rx: ReceiverWrapper<Task>,
         raft_rxs: HashMap<u64, tikv_util::mpsc::Receiver<PeerMsg<RocksEngine>>>,
+        leader_resolver: Option<LeadershipResolver>,
     }
 
     impl TestEndpointSuite {
         // It's important to matain raft receivers in `raft_rxs`, otherwise all cases
         // need to drop `endpoint` and `rx` in order manually.
         fn add_region(&mut self, region_id: u64, cap: usize) {
-            let rx = self.raft_router.add_region(region_id, cap);
+            let rx = self.cdc_handle.add_region(region_id, cap);
             self.raft_rxs.insert(region_id, rx);
             self.add_local_reader(region_id);
         }
@@ -1295,7 +1509,7 @@ mod tests {
         }
 
         fn fill_raft_rx(&self, region_id: u64) {
-            let router = &self.raft_router;
+            let router = &self.cdc_handle;
             loop {
                 match router.send_casual_msg(region_id, CasualMessage::ClearRegionSize) {
                     Ok(_) => continue,
@@ -1310,8 +1524,59 @@ mod tests {
         }
     }
 
+    struct Downstream4Test {
+        conn_id: ConnId,
+        request_id: RequestId,
+        downstream_id: DownstreamId,
+        state: Arc<AtomicCell<DownstreamState>>,
+        drain: channel::Drain,
+    }
+
+    fn register_downstream(
+        suite: &mut TestEndpointSuite,
+        region_id: u64,
+        request_id: RequestId,
+        quota: Arc<MemoryQuota>,
+    ) -> Downstream4Test {
+        let (sink, drain) = channel::channel(ConnId::default(), 1, quota);
+        let conn = Conn::new(ConnId::default(), sink, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+        suite.run(set_conn_version_task(
+            conn_id,
+            FeatureGate::batch_resolved_ts(),
+        ));
+
+        let mut request = ChangeDataRequest::default();
+        request.set_region_id(region_id);
+        request.set_request_id(request_id.0);
+        let downstream = Downstream::new(
+            String::new(),
+            request.get_region_epoch().clone(),
+            request_id,
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        let downstream_id = downstream.id;
+        let state = downstream.get_state();
+        suite.run(Task::Register {
+            request,
+            downstream,
+        });
+
+        Downstream4Test {
+            conn_id,
+            request_id,
+            downstream_id,
+            state,
+            drain,
+        }
+    }
+
     impl Deref for TestEndpointSuite {
-        type Target = Endpoint<MockRaftStoreRouter, RocksEngine>;
+        type Target = Endpoint<CdcRaftRouter<MockRaftStoreRouter>, RocksEngine, StoreMeta>;
         fn deref(&self) -> &Self::Target {
             &self.endpoint
         }
@@ -1328,71 +1593,109 @@ mod tests {
         engine: Option<RocksEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
+        mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
+    }
+
+    fn mock_endpoint_with_ts_provider(
+        cfg: &CdcConfig,
+        engine: Option<RocksEngine>,
+        api_version: ApiVersion,
+        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+    ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
-        let raft_router = MockRaftStoreRouter::new();
+        let cdc_handle = CdcRaftRouter(MockRaftStoreRouter::new());
+        let mut store_meta = StoreMeta::new(0);
+        store_meta.store_id = Some(1);
+        let region_read_progress = store_meta.region_read_progress.clone();
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        let env = Arc::new(Environment::new(1));
+        let security_mgr = Arc::new(SecurityManager::default());
+        let store_resolver_gc_interval = Duration::from_secs(60);
+        let leader_resolver = LeadershipResolver::new(
+            1,
+            pd_client.clone(),
+            env.clone(),
+            security_mgr.clone(),
+            region_read_progress,
+            store_resolver_gc_interval,
+        );
+
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let ep = Endpoint::new(
             DEFAULT_CLUSTER_ID,
             cfg,
+            &ResolvedTsConfig::default(),
+            false,
             api_version,
-            Arc::new(TestPdClient::new(0, true)),
+            pd_client,
             task_sched.clone(),
-            raft_router.clone(),
-            engine.unwrap_or_else(|| {
+            cdc_handle.clone(),
+            LocalTablets::Singleton(engine.unwrap_or_else(|| {
                 TestEngineBuilder::new()
                     .build_without_cache()
                     .unwrap()
                     .kv_engine()
-            }),
-            CdcObserver::new(task_sched),
-            Arc::new(StdMutex::new(StoreMeta::new(0))),
-            ConcurrencyManager::new(1.into()),
-            Arc::new(Environment::new(1)),
-            Arc::new(SecurityManager::default()),
-            MemoryQuota::new(usize::MAX),
+                    .unwrap()
+            })),
+            CdcObserver::new(task_sched, memory_quota.clone()),
+            Arc::new(StdMutex::new(store_meta)),
+            ConcurrencyManager::new_for_test(1.into()),
+            env,
+            security_mgr,
+            memory_quota,
+            causal_ts_provider,
         );
 
         TestEndpointSuite {
             endpoint: ep,
-            raft_router,
+            cdc_handle,
             task_rx,
             raft_rxs: HashMap::default(),
+            leader_resolver: Some(leader_resolver),
         }
     }
 
     #[test]
     fn test_api_version_check() {
-        let cfg = CdcConfig::default();
+        let mut cfg = CdcConfig::default();
+        // To make the case more stable.
+        cfg.min_ts_interval = ReadableDuration(Duration::from_secs(1));
+
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
         suite.add_region(1, 100);
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, mut rx) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
         let mut rx = rx.drain();
 
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+        suite.run(set_conn_version_task(
+            conn_id,
+            FeatureGate::batch_resolved_ts(),
+        ));
+
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
         let mut req = ChangeDataRequest::default();
         req.set_region_id(1);
         req.set_kv_api(ChangeDataRequestKvApi::TiDb);
         let region_epoch = req.get_region_epoch().clone();
-        let version = FeatureGate::batch_resolved_ts();
 
         // Compatibility error.
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            1,
+            RequestId(1),
             conn_id,
             ChangeDataRequestKvApi::RawKv,
+            false,
+            ObservedRange::default(),
         );
         req.set_kv_api(ChangeDataRequestKvApi::RawKv);
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1418,16 +1721,16 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            2,
+            RequestId(2),
             conn_id,
             ChangeDataRequestKvApi::TxnKv,
+            false,
+            ObservedRange::default(),
         );
         req.set_kv_api(ChangeDataRequestKvApi::TxnKv);
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1454,16 +1757,16 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch,
-            3,
+            RequestId(3),
             conn_id,
             ChangeDataRequestKvApi::TxnKv,
+            false,
+            ObservedRange::default(),
         );
         req.set_kv_api(ChangeDataRequestKvApi::TxnKv);
         suite.run(Task::Register {
             request: req,
             downstream,
-            conn_id,
-            version,
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1547,7 +1850,8 @@ mod tests {
             let mut updated_cfg = cfg.clone();
             {
                 // Update it to be smaller than incremental_scan_threads,
-                // which will be an invalid change and will modified to incremental_scan_threads.
+                // which will be an invalid change and will modified to
+                // incremental_scan_threads.
                 updated_cfg.incremental_scan_concurrency = 2;
             }
             let diff = cfg.diff(&updated_cfg);
@@ -1573,7 +1877,7 @@ mod tests {
             }
             let diff = cfg.diff(&updated_cfg);
 
-            assert_eq!(ep.sink_memory_quota.capacity(), usize::MAX);
+            assert_eq!(ep.sink_memory_quota.capacity(), isize::MAX as usize);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.sink_memory_quota, ReadableSize::mb(1024));
             assert_eq!(
@@ -1608,21 +1912,53 @@ mod tests {
                     < f64::EPSILON
             );
         }
+
+        // Modify incremental_fetch_speed_limit.
+        {
+            let mut updated_cfg = cfg.clone();
+            {
+                updated_cfg.incremental_fetch_speed_limit = ReadableSize::mb(2048);
+            }
+            let diff = cfg.diff(&updated_cfg);
+
+            assert_eq!(
+                ep.config.incremental_fetch_speed_limit,
+                ReadableSize::mb(512)
+            );
+            assert!(
+                (ep.fetch_speed_limiter.speed_limit() - ReadableSize::mb(512).0 as f64).abs()
+                    < f64::EPSILON
+            );
+            ep.run(Task::ChangeConfig(diff));
+            assert_eq!(
+                ep.config.incremental_fetch_speed_limit,
+                ReadableSize::mb(2048)
+            );
+            assert!(
+                (ep.fetch_speed_limiter.speed_limit() - ReadableSize::mb(2048).0 as f64).abs()
+                    < f64::EPSILON
+            );
+        }
     }
 
     #[test]
     fn test_raftstore_is_busy() {
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, _rx) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
         let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V1);
 
         // Fill the channel.
         suite.add_region(1 /* region id */, 1 /* cap */);
         suite.fill_raft_rx(1);
 
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+        suite.run(set_conn_version_task(
+            conn_id,
+            semver::Version::new(0, 0, 0),
+        ));
+
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
         let mut req = ChangeDataRequest::default();
@@ -1631,15 +1967,15 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch,
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req,
             downstream,
-            conn_id,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
 
@@ -1662,32 +1998,36 @@ mod tests {
         };
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
         suite.add_region(1, 100);
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, mut rx) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
         let mut rx = rx.drain();
 
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+
+        // Enable batch resolved ts in the test.
+        let version = FeatureGate::batch_resolved_ts();
+        suite.run(set_conn_version_task(conn_id, version));
+
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
         let mut req = ChangeDataRequest::default();
         req.set_region_id(1);
+        req.set_request_id(1);
         let region_epoch = req.get_region_epoch().clone();
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            1,
+            RequestId(1),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
-        // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
         suite
@@ -1696,66 +2036,30 @@ mod tests {
             .unwrap_err();
 
         // duplicate request error.
+        req.set_request_id(1);
         let downstream = Downstream::new(
             "".to_string(),
-            region_epoch.clone(),
-            2,
+            region_epoch,
+            RequestId(1),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
             .unwrap();
         if let CdcEvent::Event(mut e) = cdc_event.0 {
             assert_eq!(e.region_id, 1);
-            assert_eq!(e.request_id, 2);
+            assert_eq!(e.request_id, 1);
             let event = e.event.take().unwrap();
             match event {
                 Event_oneof_event::Error(err) => {
                     assert!(err.has_duplicate_request());
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        } else {
-            panic!("unknown cdc event {:?}", cdc_event);
-        }
-        assert_eq!(suite.endpoint.capture_regions.len(), 1);
-        suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_err();
-
-        // Compatibility error.
-        let downstream = Downstream::new(
-            "".to_string(),
-            region_epoch,
-            3,
-            conn_id,
-            ChangeDataRequestKvApi::TiDb,
-        );
-        suite.run(Task::Register {
-            request: req,
-            downstream,
-            conn_id,
-            // The version that does not support batch resolved ts.
-            version: semver::Version::new(0, 0, 0),
-        });
-        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
-            .unwrap()
-            .unwrap();
-        if let CdcEvent::Event(mut e) = cdc_event.0 {
-            assert_eq!(e.region_id, 1);
-            assert_eq!(e.request_id, 3);
-            let event = e.event.take().unwrap();
-            match event {
-                Event_oneof_event::Error(err) => {
-                    assert!(err.has_compatibility());
                 }
                 other => panic!("unknown event {:?}", other),
             }
@@ -1775,20 +2079,21 @@ mod tests {
         // Test non-exist region in raft router.
         let mut req = ChangeDataRequest::default();
         req.set_region_id(100);
+        req.set_request_id(1);
         let region_epoch = req.get_region_epoch().clone();
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            1,
+            RequestId(1),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.add_local_reader(100);
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
         // Region 100 is inserted into capture_regions.
         assert_eq!(suite.endpoint.capture_regions.len(), 2);
@@ -1806,19 +2111,20 @@ mod tests {
 
         // Test errors on CaptureChange message.
         req.set_region_id(101);
+        req.set_request_id(1);
         suite.add_region(101, 100);
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch,
-            1,
+            RequestId(1),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req,
             downstream,
-            conn_id,
-            version,
         });
         // Drop CaptureChange message, it should cause scan task failure.
         let timeout = Duration::from_millis(100);
@@ -1826,12 +2132,127 @@ mod tests {
         assert_eq!(suite.endpoint.capture_regions.len(), 3);
         let task = suite.task_rx.recv_timeout(timeout).unwrap();
         match task.unwrap() {
-            Task::Deregister(Deregister::Delegate { region_id, err, .. }) => {
+            Task::Deregister(Deregister::Downstream { region_id, err, .. }) => {
                 assert_eq!(region_id, 101);
-                assert!(matches!(err, Error::Other(_)), "{:?}", err);
+                assert!(matches!(err, Some(Error::Other(_))), "{:?}", err);
             }
             other => panic!("unexpected task {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_too_many_scan_tasks() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            incremental_scan_concurrency: 1,
+            incremental_scan_concurrency_limit: 1,
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+
+        // Pause scan task runtime.
+        suite.endpoint.workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        suite.endpoint.workers.spawn(async move {
+            let _ = pause_rx.recv();
+        });
+
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        // Enable batch resolved ts in the test.
+        let version = FeatureGate::batch_resolved_ts();
+        suite.run(set_conn_version_task(conn_id, version));
+
+        let mut req_header = Header::default();
+        req_header.set_cluster_id(0);
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(1);
+        let region_epoch = req.get_region_epoch().clone();
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        assert_eq!(suite.endpoint.capture_regions.len(), 1);
+
+        // Test too many scan tasks error.
+        req.set_request_id(2);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch,
+            RequestId(2),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+            .unwrap()
+            .unwrap();
+        if let CdcEvent::Event(mut e) = cdc_event.0 {
+            assert_eq!(e.region_id, 1);
+            assert_eq!(e.request_id, 2);
+            let event = e.event.take().unwrap();
+            match event {
+                Event_oneof_event::Error(err) => {
+                    assert!(err.has_server_is_busy());
+                }
+                other => panic!("unknown event {:?}", other),
+            }
+        } else {
+            panic!("unknown cdc event {:?}", cdc_event);
+        }
+
+        drop(pause_tx);
+    }
+
+    #[test]
+    fn test_raw_causal_min_ts() {
+        let sleep_interval = Duration::from_secs(1);
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(sleep_interval),
+            ..Default::default()
+        };
+        let ts_provider: Arc<CausalTsProviderImpl> =
+            Arc::new(causal_ts::tests::TestProvider::default().into());
+        let start_ts = block_on(ts_provider.async_get_ts()).unwrap();
+        let mut suite =
+            mock_endpoint_with_ts_provider(&cfg, None, ApiVersion::V2, Some(ts_provider.clone()));
+        let leader_resolver = suite.leader_resolver.take().unwrap();
+        suite.run(Task::RegisterMinTsEvent {
+            leader_resolver,
+            event_time: Instant::now(),
+        });
+        suite
+            .task_rx
+            .recv_timeout(Duration::from_millis(1500))
+            .unwrap()
+            .unwrap();
+        let end_ts = block_on(ts_provider.async_get_ts()).unwrap();
+        assert!(end_ts.into_inner() > start_ts.next().into_inner()); // may trigger more than once.
     }
 
     #[test]
@@ -1843,14 +2264,19 @@ mod tests {
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
         suite.add_region(1, 100);
 
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, mut rx) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
         let mut rx = rx.drain();
         let mut region = Region::default();
         region.set_id(1);
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+
+        // Enable batch resolved ts in the test.
+        let version = FeatureGate::batch_resolved_ts();
+        suite.run(set_conn_version_task(conn_id, version));
+
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
         let mut req = ChangeDataRequest::default();
@@ -1859,25 +2285,28 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         downstream.get_state().store(DownstreamState::Normal);
-        // Enable batch resolved ts in the test.
-        let version = FeatureGate::batch_resolved_ts();
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: version.clone(),
         });
-        let resolver = Resolver::new(1);
         let observe_id = suite.endpoint.capture_regions[&1].handle.id;
-        suite.on_region_ready(observe_id, resolver, region.clone());
-        suite.run(Task::MinTS {
+        suite
+            .capture_regions
+            .get_mut(&1)
+            .unwrap()
+            .init_lock_tracker();
+        suite.finish_scan_locks(observe_id, region.clone(), Default::default());
+        suite.run(Task::MinTs {
             regions: vec![1],
             min_ts: TimeStamp::from(1),
+            current_ts: TimeStamp::zero(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1894,25 +2323,30 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         downstream.get_state().store(DownstreamState::Normal);
         suite.add_region(2, 100);
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version,
         });
-        let resolver = Resolver::new(2);
         region.set_id(2);
         let observe_id = suite.endpoint.capture_regions[&2].handle.id;
-        suite.on_region_ready(observe_id, resolver, region);
-        suite.run(Task::MinTS {
+        suite
+            .capture_regions
+            .get_mut(&2)
+            .unwrap()
+            .init_lock_tracker();
+        suite.finish_scan_locks(observe_id, region, Default::default());
+        suite.run(Task::MinTs {
             regions: vec![1, 2],
             min_ts: TimeStamp::from(2),
+            current_ts: TimeStamp::zero(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1926,37 +2360,48 @@ mod tests {
         }
 
         // Register region 3 to another conn which is not support batch resolved ts.
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, mut rx2) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx2) = channel::channel(ConnId::default(), 1, quota);
         let mut rx2 = rx2.drain();
         let mut region = Region::default();
         region.set_id(3);
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+        suite.run(set_conn_version_task(
+            conn_id,
+            semver::Version::new(4, 0, 5),
+        ));
+
         req.set_region_id(3);
+        req.set_request_id(3);
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch,
-            3,
+            RequestId(3),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         downstream.get_state().store(DownstreamState::Normal);
         suite.add_region(3, 100);
         suite.run(Task::Register {
             request: req,
             downstream,
-            conn_id,
-            version: semver::Version::new(4, 0, 5),
         });
-        let resolver = Resolver::new(3);
         region.set_id(3);
         let observe_id = suite.endpoint.capture_regions[&3].handle.id;
-        suite.on_region_ready(observe_id, resolver, region);
-        suite.run(Task::MinTS {
+        suite
+            .capture_regions
+            .get_mut(&3)
+            .unwrap()
+            .init_lock_tracker();
+        suite.finish_scan_locks(observe_id, region, Default::default());
+        suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
             min_ts: TimeStamp::from(3),
+            current_ts: TimeStamp::zero(),
         });
         let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
             .unwrap()
@@ -1992,13 +2437,18 @@ mod tests {
     fn test_deregister() {
         let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V1);
         suite.add_region(1, 100);
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
-        let (tx, mut rx) = channel::channel(1, quota);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
         let mut rx = rx.drain();
 
-        let conn = Conn::new(tx, String::new());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
         suite.run(Task::OpenConn { conn });
+        suite.run(set_conn_version_task(
+            conn_id,
+            semver::Version::new(0, 0, 0),
+        ));
+
         let mut req_header = Header::default();
         req_header.set_cluster_id(0);
         let mut req = ChangeDataRequest::default();
@@ -2007,25 +2457,26 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
-        let downstream_id = downstream.get_id();
+        let downstream_id = downstream.id;
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
 
         let mut err_header = ErrorHeader::default();
         err_header.set_not_leader(Default::default());
         let deregister = Deregister::Downstream {
+            conn_id,
+            request_id: RequestId(0),
             region_id: 1,
             downstream_id,
-            conn_id,
             err: Some(Error::request(err_header.clone())),
         };
         suite.run(Task::Deregister(deregister));
@@ -2049,33 +2500,35 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch.clone(),
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
-        let new_downstream_id = downstream.get_id();
+        let new_downstream_id = downstream.id;
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
 
         let deregister = Deregister::Downstream {
+            conn_id,
+            request_id: RequestId(0),
             region_id: 1,
             downstream_id,
-            conn_id,
             err: Some(Error::request(err_header.clone())),
         };
         suite.run(Task::Deregister(deregister));
-        assert!(channel::recv_timeout(&mut rx, Duration::from_millis(200)).is_err());
+        channel::recv_timeout(&mut rx, Duration::from_millis(200)).unwrap_err();
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
 
         let deregister = Deregister::Downstream {
+            conn_id,
+            request_id: RequestId(0),
             region_id: 1,
             downstream_id: new_downstream_id,
-            conn_id,
             err: Some(Error::request(err_header.clone())),
         };
         suite.run(Task::Deregister(deregister));
@@ -2100,21 +2553,21 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch,
-            0,
+            RequestId(0),
             conn_id,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req,
             downstream,
-            conn_id,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
         let deregister = Deregister::Delegate {
             region_id: 1,
-            // A stale ObserveID (different from the actual one).
-            observe_id: ObserveID::new(),
+            // A stale ObserveId (different from the actual one).
+            observe_id: ObserveId::new(),
             err: Error::request(err_header),
         };
         suite.run(Task::Deregister(deregister));
@@ -2136,13 +2589,15 @@ mod tests {
         // Open two connections a and b, registers region 1, 2 to conn a and
         // region 3 to conn b.
         let mut conn_rxs = vec![];
-        let quota = channel::MemoryQuota::new(usize::MAX);
-        for region_ids in vec![vec![1, 2], vec![3]] {
-            let (tx, rx) = channel::channel(1, quota.clone());
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        for region_ids in [vec![1, 2], vec![3]] {
+            let (tx, rx) = channel::channel(ConnId::default(), 1, quota.clone());
             conn_rxs.push(rx);
-            let conn = Conn::new(tx, String::new());
+            let conn = Conn::new(ConnId::default(), tx, String::new());
             let conn_id = conn.get_id();
             suite.run(Task::OpenConn { conn });
+            let version = FeatureGate::batch_resolved_ts();
+            suite.run(set_conn_version_task(conn_id, version));
 
             for region_id in region_ids {
                 suite.add_region(region_id, 100);
@@ -2154,22 +2609,26 @@ mod tests {
                 let downstream = Downstream::new(
                     "".to_string(),
                     region_epoch.clone(),
-                    0,
+                    RequestId(0),
                     conn_id,
                     ChangeDataRequestKvApi::TiDb,
+                    false,
+                    ObservedRange::default(),
                 );
                 downstream.get_state().store(DownstreamState::Normal);
                 suite.run(Task::Register {
                     request: req.clone(),
                     downstream,
-                    conn_id,
-                    version: FeatureGate::batch_resolved_ts(),
                 });
-                let resolver = Resolver::new(region_id);
                 let observe_id = suite.endpoint.capture_regions[&region_id].handle.id;
                 let mut region = Region::default();
                 region.set_id(region_id);
-                suite.on_region_ready(observe_id, resolver, region);
+                suite
+                    .capture_regions
+                    .get_mut(&region_id)
+                    .unwrap()
+                    .init_lock_tracker();
+                suite.finish_scan_locks(observe_id, region, Default::default());
             }
         }
 
@@ -2187,9 +2646,10 @@ mod tests {
             }
         };
 
-        suite.run(Task::MinTS {
+        suite.run(Task::MinTs {
             regions: vec![1],
             min_ts: TimeStamp::from(1),
+            current_ts: TimeStamp::zero(),
         });
         // conn a must receive a resolved ts that only contains region 1.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1], 1);
@@ -2200,9 +2660,10 @@ mod tests {
         )
         .unwrap_err();
 
-        suite.run(Task::MinTS {
+        suite.run(Task::MinTs {
             regions: vec![1, 2],
             min_ts: TimeStamp::from(2),
+            current_ts: TimeStamp::zero(),
         });
         // conn a must receive a resolved ts that contains region 1 and region 2.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1, 2], 2);
@@ -2213,18 +2674,20 @@ mod tests {
         )
         .unwrap_err();
 
-        suite.run(Task::MinTS {
+        suite.run(Task::MinTs {
             regions: vec![1, 2, 3],
             min_ts: TimeStamp::from(3),
+            current_ts: TimeStamp::zero(),
         });
         // conn a must receive a resolved ts that contains region 1 and region 2.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1, 2], 3);
         // conn b must receive a resolved ts that contains region 3.
         assert_batch_resolved_ts(conn_rxs.get_mut(1).unwrap(), vec![3], 3);
 
-        suite.run(Task::MinTS {
+        suite.run(Task::MinTs {
             regions: vec![1, 3],
             min_ts: TimeStamp::from(4),
+            current_ts: TimeStamp::zero(),
         });
         // conn a must receive a resolved ts that only contains region 1.
         assert_batch_resolved_ts(conn_rxs.get_mut(0).unwrap(), vec![1], 4);
@@ -2242,20 +2705,28 @@ mod tests {
     fn test_deregister_conn_then_delegate() {
         let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V1);
         suite.add_region(1, 100);
-        let quota = crate::channel::MemoryQuota::new(usize::MAX);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
 
         // Open conn a
-        let (tx1, _rx1) = channel::channel(1, quota.clone());
-        let conn_a = Conn::new(tx1, String::new());
+        let (tx1, _rx1) = channel::channel(ConnId::default(), 1, quota.clone());
+        let conn_a = Conn::new(ConnId::default(), tx1, String::new());
         let conn_id_a = conn_a.get_id();
         suite.run(Task::OpenConn { conn: conn_a });
+        suite.run(set_conn_version_task(
+            conn_id_a,
+            semver::Version::new(0, 0, 0),
+        ));
 
         // Open conn b
-        let (tx2, mut rx2) = channel::channel(1, quota);
+        let (tx2, mut rx2) = channel::channel(ConnId::default(), 1, quota);
         let mut rx2 = rx2.drain();
-        let conn_b = Conn::new(tx2, String::new());
+        let conn_b = Conn::new(ConnId::default(), tx2, String::new());
         let conn_id_b = conn_b.get_id();
         suite.run(Task::OpenConn { conn: conn_b });
+        suite.run(set_conn_version_task(
+            conn_id_b,
+            semver::Version::new(0, 0, 0),
+        ));
 
         // Register region 1 (epoch 2) at conn a.
         let mut req_header = Header::default();
@@ -2267,15 +2738,15 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch_2.clone(),
-            0,
+            RequestId(0),
             conn_id_a,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id: conn_id_a,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
         let observe_id = suite.endpoint.capture_regions[&1].handle.id;
@@ -2290,15 +2761,15 @@ mod tests {
         let downstream = Downstream::new(
             "".to_string(),
             region_epoch_1,
-            0,
+            RequestId(0),
             conn_id_b,
             ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
         );
         suite.run(Task::Register {
             request: req.clone(),
             downstream,
-            conn_id: conn_id_b,
-            version: semver::Version::new(0, 0, 0),
         });
         assert_eq!(suite.endpoint.capture_regions.len(), 1);
 
@@ -2310,10 +2781,15 @@ mod tests {
         let mut region = Region::default();
         region.id = 1;
         region.set_region_epoch(region_epoch_2);
-        suite.run(Task::ResolverReady {
+        suite
+            .capture_regions
+            .get_mut(&1)
+            .unwrap()
+            .init_lock_tracker();
+        suite.run(Task::FinishScanLocks {
             observe_id,
             region: region.clone(),
-            resolver: Resolver::new(1),
+            locks: Default::default(),
         });
 
         // Deregister deletgate due to epoch not match for conn b.
@@ -2367,11 +2843,6 @@ mod tests {
         assert!(regions.contains(&5));
         assert!(regions.contains(&6));
 
-        // Empty regions
-        let (ts, regions) = heap.to_hash_set();
-        assert_eq!(ts, TimeStamp::max());
-        assert!(regions.is_empty());
-
         let mut heap1 = ResolvedRegionHeap {
             heap: BinaryHeap::new(),
         };
@@ -2384,20 +2855,652 @@ mod tests {
         assert_eq!(ts, 3.into());
         assert_eq!(regions.len(), 1);
         assert!(regions.contains(&3));
+    }
 
-        let (ts, regions) = heap1.to_hash_set();
-        assert_eq!(ts, 4.into());
-        assert_eq!(regions.len(), 3);
-        assert!(regions.contains(&4));
-        assert!(regions.contains(&5));
-        assert!(regions.contains(&6));
+    #[test]
+    fn test_on_min_ts() {
+        let cfg = CdcConfig {
+            // Disable automatic advance resolved ts during test.
+            min_ts_interval: ReadableDuration(Duration::from_secs(1000)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
 
-        heap1.reset_and_shrink_to(3);
-        assert_eq!(3, heap1.heap.capacity());
-        assert!(heap1.heap.is_empty());
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+        // Enable batch resolved ts in the test.
+        let version = FeatureGate::batch_resolved_ts();
+        suite.run(set_conn_version_task(conn_id, version));
 
-        heap1.push(1, 1.into());
-        heap1.clear();
-        assert!(heap1.heap.is_empty());
+        let mut req_header = Header::default();
+        req_header.set_cluster_id(0);
+
+        let mut regions = vec![];
+        for id in 1..4097 {
+            regions.push(id);
+            suite.add_region(id, 100);
+
+            let mut req = ChangeDataRequest::default();
+            req.set_region_id(id);
+            let region_epoch = req.get_region_epoch().clone();
+            let downstream = Downstream::new(
+                "".to_string(),
+                region_epoch.clone(),
+                RequestId(0),
+                conn_id,
+                ChangeDataRequestKvApi::TiDb,
+                false,
+                ObservedRange::default(),
+            );
+            on_init_downstream(&downstream.get_state());
+            post_init_downstream(&downstream.get_state());
+            suite.run(Task::Register {
+                request: req.clone(),
+                downstream,
+            });
+
+            let mut locks = BTreeMap::<Key, MiniLock>::default();
+            locks.insert(
+                Key::from_encoded(vec![]),
+                MiniLock::from_ts(TimeStamp::compose(0, id)),
+            );
+            let mut region = Region::default();
+            region.id = id;
+            region.set_region_epoch(region_epoch);
+            suite
+                .capture_regions
+                .get_mut(&id)
+                .unwrap()
+                .init_lock_tracker();
+            let failed = suite
+                .capture_regions
+                .get_mut(&id)
+                .unwrap()
+                .finish_scan_locks(region, locks)
+                .unwrap();
+            assert!(failed.is_empty());
+        }
+        suite
+            .task_rx
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err();
+
+        suite.run(Task::MinTs {
+            regions,
+            min_ts: TimeStamp::compose(0, 4096),
+            current_ts: TimeStamp::compose(0, 4096),
+        });
+
+        // There should be at least 3 resolved ts events.
+        let mut last_resolved_ts = 0;
+        let mut last_batch_count = 0;
+        for _ in 0..3 {
+            let event = recv_timeout(&mut rx, Duration::from_millis(100))
+                .unwrap()
+                .unwrap()
+                .0;
+            assert!(last_resolved_ts < event.resolved_ts().ts, "{:?}", event);
+            assert!(
+                last_batch_count < event.resolved_ts().regions.len(),
+                "{:?}",
+                event
+            );
+            last_resolved_ts = event.resolved_ts().ts;
+            last_batch_count = event.resolved_ts().regions.len();
+        }
+    }
+
+    #[test]
+    fn test_register_deregister_with_multiplexing() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let version = FeatureGate::batch_resolved_ts();
+        suite.run(set_conn_version_task(conn_id, version));
+
+        let mut req_header = Header::default();
+        req_header.set_cluster_id(0);
+        let mut req = ChangeDataRequest::default();
+
+        req.set_region_id(1);
+        req.set_request_id(1);
+        let region_epoch = req.get_region_epoch().clone();
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 1);
+
+        // Subscribe one region with a different request_id is allowed.
+        req.set_request_id(2);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(2),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 2);
+
+        // Subscribe one region with a same request_id is not allowed.
+        req.set_request_id(2);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(2),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 2);
+        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+            .unwrap()
+            .unwrap();
+        let check = matches!(cdc_event.0, CdcEvent::Event(e) if {
+            matches!(e.event, Some(Event_oneof_event::Error(ref err)) if {
+                err.has_duplicate_request()
+            })
+        });
+        assert!(check);
+
+        // Deregister an unexist downstream.
+        suite.run(Task::Deregister(Deregister::Downstream {
+            conn_id,
+            request_id: RequestId(1),
+            region_id: 1,
+            downstream_id: DownstreamId::new(),
+            err: None,
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 2);
+
+        // Deregister an unexist delegate.
+        suite.run(Task::Deregister(Deregister::Delegate {
+            region_id: 1,
+            observe_id: ObserveId::new(),
+            err: Error::Rocks("test error".to_owned()),
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 2);
+
+        // Deregister an exist downstream.
+        let downstream_id = suite.capture_regions[&1].downstreams()[0].id;
+        suite.run(Task::Deregister(Deregister::Downstream {
+            conn_id,
+            request_id: RequestId(1),
+            region_id: 1,
+            downstream_id,
+            err: Some(Error::Rocks("test error".to_owned())),
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 1);
+        let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+            .unwrap()
+            .unwrap();
+        let check = matches!(cdc_event.0, CdcEvent::Event(e) if {
+            matches!(e.event, Some(Event_oneof_event::Error(ref err)) if {
+                err.has_region_not_found()
+            })
+        });
+        assert!(check);
+
+        // Subscribe one region with a different request_id is allowed.
+        req.set_request_id(1);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req.clone(),
+            downstream,
+        });
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 2);
+
+        // Deregister an exist delegate.
+        let observe_id = suite.capture_regions[&1].handle.id;
+        suite.run(Task::Deregister(Deregister::Delegate {
+            region_id: 1,
+            observe_id,
+            err: Error::Rocks("test error".to_owned()),
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 0);
+        assert_eq!(suite.capture_regions.len(), 0);
+        for _ in 0..2 {
+            let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+            let check = matches!(cdc_event.0, CdcEvent::Event(e) if {
+                matches!(e.event, Some(Event_oneof_event::Error(ref err)) if {
+                    err.has_region_not_found()
+                })
+            });
+            assert!(check);
+        }
+
+        // Resubscribe the region.
+        for i in 1..=2 {
+            req.set_request_id(i as _);
+            let downstream = Downstream::new(
+                "".to_string(),
+                region_epoch.clone(),
+                RequestId(i),
+                conn_id,
+                ChangeDataRequestKvApi::TiDb,
+                false,
+                ObservedRange::default(),
+            );
+            suite.run(Task::Register {
+                request: req.clone(),
+                downstream,
+            });
+            assert_eq!(suite.connections[&conn_id].downstreams_count(), i as usize);
+        }
+
+        // Deregister the request.
+        suite.run(Task::Deregister(Deregister::Request {
+            conn_id,
+            request_id: RequestId(1),
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 1);
+        suite.run(Task::Deregister(Deregister::Request {
+            conn_id,
+            request_id: RequestId(2),
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 0);
+        assert_eq!(suite.capture_regions.len(), 0);
+        for _ in 0..2 {
+            let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+            let check = matches!(cdc_event.0, CdcEvent::Event(e) if {
+                matches!(e.event, Some(Event_oneof_event::Error(ref err)) if {
+                    err.has_region_not_found()
+                })
+            });
+            assert!(check);
+        }
+
+        // Resubscribe the region.
+        suite.add_region(2, 100);
+        for i in 1..=2 {
+            req.set_request_id(1);
+            req.set_region_id(i);
+            let downstream = Downstream::new(
+                "".to_string(),
+                region_epoch.clone(),
+                RequestId(1),
+                conn_id,
+                ChangeDataRequestKvApi::TiDb,
+                false,
+                ObservedRange::default(),
+            );
+            suite.run(Task::Register {
+                request: req.clone(),
+                downstream,
+            });
+            assert_eq!(suite.connections[&conn_id].downstreams_count(), i as usize);
+        }
+
+        // Deregister regions one by one in the request.
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(1),
+            region_id: 1,
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 1);
+        assert_eq!(suite.capture_regions.len(), 1);
+
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(1),
+            region_id: 2,
+        }));
+        assert_eq!(suite.connections[&conn_id].downstreams_count(), 0);
+        assert_eq!(suite.capture_regions.len(), 0);
+
+        for _ in 0..2 {
+            let cdc_event = channel::recv_timeout(&mut rx, Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+            let check = matches!(cdc_event.0, CdcEvent::Event(e) if {
+                matches!(e.event, Some(Event_oneof_event::Error(ref err)) if {
+                    err.has_region_not_found()
+                })
+            });
+            assert!(check);
+        }
+    }
+
+    #[test]
+    fn test_register_after_connection_deregistered() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        suite.run(Task::Deregister(Deregister::Conn(conn_id)));
+
+        let mut req = ChangeDataRequest::default();
+
+        req.set_region_id(1);
+        req.set_request_id(1);
+        let region_epoch = req.get_region_epoch().clone();
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        assert!(suite.connections.is_empty());
+    }
+
+    #[test]
+    fn test_init_downstream() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let request_id = RequestId(1);
+        let Downstream4Test {
+            conn_id,
+            downstream_id,
+            state: downstream_state,
+            mut drain,
+            ..
+        } = register_downstream(&mut suite, 1, request_id, quota);
+
+        let observe_id = suite.capture_regions[&1].handle.id;
+        let build_resolver = Arc::new(AtomicBool::new(false));
+        let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        suite.run(Task::InitDownstream {
+            conn_id,
+            region_id: 1,
+            request_id,
+            observe_id,
+            downstream_id,
+            downstream_state: downstream_state.clone(),
+            build_resolver: build_resolver.clone(),
+            incremental_scan_barrier: Some(Box::new(move |()| {
+                barrier_tx.send(()).unwrap();
+            })),
+            cb: Box::new(move || {
+                response_tx.send(()).unwrap();
+            }),
+        });
+
+        assert_eq!(downstream_state.load(), DownstreamState::Initializing);
+        assert!(build_resolver.load(Ordering::Acquire));
+        response_rx.try_recv().unwrap();
+        assert_eq!(
+            barrier_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+
+        let mut drain = drain.drain();
+        assert!(matches!(
+            block_on(futures::StreamExt::next(&mut drain)),
+            Some((CdcEvent::Barrier(_), _))
+        ));
+        barrier_rx.try_recv().unwrap();
+
+        let duplicate_build_resolver = Arc::new(AtomicBool::new(false));
+        let (barrier_cb, barrier_fut) = tikv_util::future::paired_future_callback::<()>();
+        let (response_cb, response_fut) = tikv_util::future::paired_future_callback::<()>();
+        suite.run(Task::InitDownstream {
+            conn_id,
+            region_id: 1,
+            request_id,
+            observe_id,
+            downstream_id,
+            downstream_state: downstream_state.clone(),
+            build_resolver: duplicate_build_resolver.clone(),
+            incremental_scan_barrier: Some(barrier_cb),
+            cb: Box::new(move || response_cb(())),
+        });
+
+        assert_eq!(downstream_state.load(), DownstreamState::Initializing);
+        assert!(!duplicate_build_resolver.load(Ordering::Acquire));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(barrier_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(response_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+    }
+
+    #[test]
+    fn test_init_downstream_sink_barrier_error() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let request_id = RequestId(1);
+        let Downstream4Test {
+            conn_id,
+            downstream_id,
+            state: downstream_state,
+            drain,
+            ..
+        } = register_downstream(&mut suite, 1, request_id, quota);
+
+        let observe_id = suite.capture_regions[&1].handle.id;
+        let build_resolver = Arc::new(AtomicBool::new(false));
+        let (barrier_cb, barrier_fut) = tikv_util::future::paired_future_callback::<()>();
+        let (response_cb, response_fut) = tikv_util::future::paired_future_callback::<()>();
+        drop(drain);
+        suite.run(Task::InitDownstream {
+            conn_id,
+            region_id: 1,
+            request_id,
+            observe_id,
+            downstream_id,
+            downstream_state: downstream_state.clone(),
+            build_resolver: build_resolver.clone(),
+            incremental_scan_barrier: Some(barrier_cb),
+            cb: Box::new(move || response_cb(())),
+        });
+
+        assert_eq!(downstream_state.load(), DownstreamState::Uninitialized);
+        let batch = lock_multibatch(1, observe_id);
+        suite.sink_memory_quota.alloc_force(batch.size());
+        suite.run(Task::MultiBatch {
+            multi: vec![batch],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+        });
+        assert!(build_resolver.load(Ordering::Acquire));
+        assert!(
+            !suite
+                .capture_regions
+                .get_mut(&1)
+                .unwrap()
+                .init_lock_tracker()
+        );
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(barrier_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(response_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+    }
+
+    #[test]
+    fn test_late_init_downstream_tracks_multibatch_after_conn_deregistered() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let downstream_a = register_downstream(&mut suite, 1, RequestId(1), quota.clone());
+        let observe_id = suite.capture_regions[&1].handle.id;
+        let downstream_b = register_downstream(&mut suite, 1, RequestId(2), quota);
+
+        let build_resolver = Arc::new(AtomicBool::new(false));
+        let (barrier_cb, barrier_fut) = tikv_util::future::paired_future_callback::<()>();
+        let (response_cb, response_fut) = tikv_util::future::paired_future_callback::<()>();
+        let late_task = Task::InitDownstream {
+            conn_id: downstream_a.conn_id,
+            region_id: 1,
+            request_id: downstream_a.request_id,
+            observe_id,
+            downstream_id: downstream_a.downstream_id,
+            downstream_state: downstream_a.state.clone(),
+            build_resolver: build_resolver.clone(),
+            incremental_scan_barrier: Some(barrier_cb),
+            cb: Box::new(move || response_cb(())),
+        };
+
+        suite.run(Task::Deregister(Deregister::Conn(downstream_a.conn_id)));
+        suite.run(late_task);
+
+        assert!(!suite.connections.contains_key(&downstream_a.conn_id));
+        assert_eq!(downstream_a.state.load(), DownstreamState::Stopped);
+        assert!(build_resolver.load(Ordering::Acquire));
+
+        // The capture-change callback enables observation before it schedules
+        // `InitDownstream`, so a lock update can be the next endpoint task even
+        // when the original downstream has already been deregistered. The
+        // delegate must leave `LockTracker::Pending` before returning above.
+        let batch = lock_multibatch(1, observe_id);
+        suite.sink_memory_quota.alloc_force(batch.size());
+        suite.run(Task::MultiBatch {
+            multi: vec![batch],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+        });
+        assert!(
+            !suite
+                .capture_regions
+                .get_mut(&1)
+                .unwrap()
+                .init_lock_tracker()
+        );
+
+        let delegate = &suite.capture_regions[&1];
+        assert!(delegate.downstream(downstream_a.downstream_id).is_none());
+        assert_eq!(delegate.downstreams().len(), 1);
+        assert_eq!(delegate.downstreams()[0].id, downstream_b.downstream_id);
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(barrier_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(response_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+    }
+
+    #[test]
+    fn test_init_downstream_rejects_stale_observe_id() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+        suite.add_region(1, 100);
+
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let request_id = RequestId(1);
+        let Downstream4Test {
+            conn_id,
+            downstream_id,
+            state: downstream_state,
+            drain: _drain,
+            ..
+        } = register_downstream(&mut suite, 1, request_id, quota);
+
+        let stale_observe_id = ObserveId::new();
+        assert_ne!(stale_observe_id, suite.capture_regions[&1].handle.id);
+        let build_resolver = Arc::new(AtomicBool::new(false));
+        let (barrier_cb, barrier_fut) = tikv_util::future::paired_future_callback::<()>();
+        let (response_cb, response_fut) = tikv_util::future::paired_future_callback::<()>();
+        suite.run(Task::InitDownstream {
+            conn_id,
+            region_id: 1,
+            request_id,
+            observe_id: stale_observe_id,
+            downstream_id,
+            downstream_state: downstream_state.clone(),
+            build_resolver: build_resolver.clone(),
+            incremental_scan_barrier: Some(barrier_cb),
+            cb: Box::new(move || response_cb(())),
+        });
+
+        assert_eq!(downstream_state.load(), DownstreamState::Uninitialized);
+        assert!(!build_resolver.load(Ordering::Acquire));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(barrier_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
+        assert!(matches!(
+            tikv_util::future::block_on_timeout(response_fut, Duration::from_millis(100)),
+            Ok(Err(_))
+        ));
     }
 }

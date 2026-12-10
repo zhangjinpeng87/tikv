@@ -1,142 +1,41 @@
-// Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use std::{fmt, marker::PhantomData};
+use std::sync::{Arc, mpsc::SyncSender};
 
-use engine_traits::{KvEngine, Snapshot};
+use collections::HashSet;
+use health_controller::types::LatencyInspector;
 use kvproto::{
-    kvrpcpb::ExtraOp as TxnExtraOp,
+    import_sstpb::SstMeta,
     metapb,
-    raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
+    metapb::RegionEpoch,
+    pdpb,
+    raft_cmdpb::{RaftCmdRequest, RaftRequestHeader},
+    raft_serverpb::RaftMessage,
 };
 use raftstore::store::{
-    fsm::ApplyTaskRes, metrics::RaftEventDurationType, InspectedRaftMessage, RegionSnapshot,
+    FetchedLogs, GenSnapRes, RaftCmdExtraOpts, TabletSnapKey, UnsafeRecoveryExecutePlanSyncer,
+    UnsafeRecoveryFillOutReportSyncer, UnsafeRecoveryForceLeaderSyncer,
+    UnsafeRecoveryWaitApplySyncer, fsm::ChangeObserver, metrics::RaftEventDurationType,
+    simple_write::SimpleWriteBinary,
 };
-use tikv_util::{memory::HeapSize, time::Instant};
+use resource_control::ResourceMetered;
+use tikv_util::time::Instant;
 
-pub struct WriteResponseChannel;
+use super::response_channel::{
+    AnyResChannel, CmdResChannel, CmdResSubscriber, DebugInfoChannel, QueryResChannel,
+    QueryResSubscriber,
+};
+use crate::{
+    operation::{CatchUpLogs, ReplayWatch, RequestHalfSplit, RequestSplit, SplitInit},
+    router::ApplyRes,
+};
 
-impl WriteResponseChannel {
-    /// Called after a request is proposed to the raft group successfully. It's
-    /// used to notify the caller to move on early because it's very likely the
-    /// request will be applied to the raftstore.
-    pub fn notify_proposed(&self) {}
-
-    /// Called after a request is committed and before it's being applied, and
-    /// it's guaranteed that the request will be successfully applied soon.
-    pub fn notify_committed(&self) {}
-
-    pub fn notify_applied(&self, _res: Result<(), RaftCmdResponse>) {}
-}
-
-pub struct ReadResponseChannel<S> {
-    _snap: PhantomData<S>,
-}
-
-pub struct ReadResponse<S: Snapshot> {
-    pub snapshot: RegionSnapshot<S>,
-    // What is this?
-    pub txn_extra_op: TxnExtraOp,
-}
-
-impl<S: Snapshot> ReadResponseChannel<S> {
-    pub fn notify_read(&self, _res: Result<ReadResponse<S>, RaftCmdResponse>) {}
-}
-
-// This is only necessary because of seeming limitations in derive(Clone) w/r/t
-// generics. If it can be deleted in the future in favor of derive, it should
-// be.
-impl<S> Clone for ReadResponse<S>
-where
-    S: Snapshot,
-{
-    fn clone(&self) -> ReadResponse<S> {
-        ReadResponse {
-            snapshot: self.snapshot.clone(),
-            txn_extra_op: self.txn_extra_op,
-        }
-    }
-}
-
-/// Variants of channels for `Msg`.
-///  - `Read`: a channel for read only requests including `StatusRequest`,
-///         `GetRequest` and `SnapRequest`
-///  - `Write`: a channel for write only requests including `AdminRequest`
-///          `PutRequest`, `DeleteRequest` and `DeleteRangeRequest`.
-/// Prefer channel rather than callback because:
-/// 1. channel can be reused, hence reduce allocations.
-/// 2. channel may not need dynamic dispatch.
-/// 3. caller can use async fashion.
-/// 4. there will be no callback leak.
-pub enum ResponseChannel<S> {
-    /// No callback.
-    None,
-    /// Read callback.
-    Read(ReadResponseChannel<S>),
-    /// Write callback.
-    Write(WriteResponseChannel),
-}
-
-impl<S: Snapshot> HeapSize for ResponseChannel<S> {}
-
-impl<S> ResponseChannel<S>
-where
-    S: Snapshot,
-{
-    pub fn notify_applied(self, resp: RaftCmdResponse) {
-        match self {
-            ResponseChannel::None => (),
-            ResponseChannel::Read(read) => {
-                read.notify_read(Err(resp));
-            }
-            ResponseChannel::Write(write) => {
-                write.notify_applied(Err(resp));
-            }
-        }
-    }
-
-    pub fn notify_proposed(&mut self) {
-        if let ResponseChannel::Write(write) = self {
-            write.notify_proposed();
-        }
-    }
-
-    pub fn notify_committed(&mut self) {
-        if let ResponseChannel::Write(write) = self {
-            write.notify_committed();
-        }
-    }
-
-    pub fn invoke_read(self, args: ReadResponse<S>) {
-        match self {
-            ResponseChannel::Read(read) => read.notify_read(Ok(args)),
-            other => panic!("expect Callback::Read(..), got {:?}", other),
-        }
-    }
-
-    pub fn is_none(&self) -> bool {
-        matches!(self, ResponseChannel::None)
-    }
-}
-
-impl<S> fmt::Debug for ResponseChannel<S>
-where
-    S: Snapshot,
-{
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ResponseChannel::None => write!(fmt, "Callback::None"),
-            ResponseChannel::Read(_) => write!(fmt, "Callback::Read(..)"),
-            ResponseChannel::Write { .. } => write!(fmt, "Callback::Write(..)"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash)]
 #[repr(u8)]
 pub enum PeerTick {
     Raft = 0,
-    RaftLogGc = 1,
+    CompactLog = 1,
     SplitRegionCheck = 2,
     PdHeartbeat = 3,
     CheckMerge = 4,
@@ -145,16 +44,18 @@ pub enum PeerTick {
     CheckLeaderLease = 7,
     ReactivateMemoryLock = 8,
     ReportBuckets = 9,
+    CheckLongUncommitted = 10,
+    GcPeer = 11,
 }
 
 impl PeerTick {
-    pub const VARIANT_COUNT: usize = Self::get_all_ticks().len();
+    pub const VARIANT_COUNT: usize = Self::all_ticks().len();
 
     #[inline]
     pub fn tag(self) -> &'static str {
         match self {
             PeerTick::Raft => "raft",
-            PeerTick::RaftLogGc => "raft_log_gc",
+            PeerTick::CompactLog => "compact_log",
             PeerTick::SplitRegionCheck => "split_region_check",
             PeerTick::PdHeartbeat => "pd_heartbeat",
             PeerTick::CheckMerge => "check_merge",
@@ -163,13 +64,15 @@ impl PeerTick {
             PeerTick::CheckLeaderLease => "check_leader_lease",
             PeerTick::ReactivateMemoryLock => "reactivate_memory_lock",
             PeerTick::ReportBuckets => "report_buckets",
+            PeerTick::CheckLongUncommitted => "check_long_uncommitted",
+            PeerTick::GcPeer => "gc_peer",
         }
     }
 
-    pub const fn get_all_ticks() -> &'static [PeerTick] {
+    pub const fn all_ticks() -> &'static [PeerTick] {
         const TICKS: &[PeerTick] = &[
             PeerTick::Raft,
-            PeerTick::RaftLogGc,
+            PeerTick::CompactLog,
             PeerTick::SplitRegionCheck,
             PeerTick::PdHeartbeat,
             PeerTick::CheckMerge,
@@ -178,6 +81,8 @@ impl PeerTick {
             PeerTick::CheckLeaderLease,
             PeerTick::ReactivateMemoryLock,
             PeerTick::ReportBuckets,
+            PeerTick::CheckLongUncommitted,
+            PeerTick::GcPeer,
         ];
         TICKS
     }
@@ -190,6 +95,7 @@ pub enum StoreTick {
     SnapGc,
     ConsistencyCheck,
     CleanupImportSst,
+    CompactCheck,
 }
 
 impl StoreTick {
@@ -200,94 +106,299 @@ impl StoreTick {
             StoreTick::SnapGc => RaftEventDurationType::snap_gc,
             StoreTick::ConsistencyCheck => RaftEventDurationType::consistency_check,
             StoreTick::CleanupImportSst => RaftEventDurationType::cleanup_import_sst,
+            StoreTick::CompactCheck => RaftEventDurationType::compact_check,
         }
     }
 }
 
-/// Raft command is the command that is expected to be proposed by the
-/// leader of the target raft group.
+/// Command that can be handled by raftstore.
 #[derive(Debug)]
-pub struct RaftCommand<S: Snapshot> {
+pub struct RaftRequest<C> {
     pub send_time: Instant,
     pub request: RaftCmdRequest,
-    pub ch: ResponseChannel<S>,
+    pub ch: C,
 }
 
-impl<S: Snapshot> RaftCommand<S> {
-    #[inline]
-    pub fn new(request: RaftCmdRequest, ch: ResponseChannel<S>) -> RaftCommand<S> {
-        RaftCommand {
+impl<C> RaftRequest<C> {
+    pub fn new(request: RaftCmdRequest, ch: C) -> Self {
+        RaftRequest {
+            send_time: Instant::now(),
             request,
             ch,
-            send_time: Instant::now(),
         }
     }
+}
+
+#[derive(Debug)]
+pub struct SimpleWrite {
+    pub send_time: Instant,
+    pub header: Box<RaftRequestHeader>,
+    pub data: SimpleWriteBinary,
+    pub ch: CmdResChannel,
+    pub extra_opts: RaftCmdExtraOpts,
+}
+
+#[derive(Debug)]
+pub struct UnsafeWrite {
+    pub send_time: Instant,
+    pub data: SimpleWriteBinary,
+}
+
+#[derive(Debug)]
+pub struct CaptureChange {
+    pub observer: ChangeObserver,
+    pub region_epoch: RegionEpoch,
+    // A callback accepts a snapshot.
+    pub snap_cb: AnyResChannel,
 }
 
 /// Message that can be sent to a peer.
-pub enum PeerMsg<EK: KvEngine> {
+#[derive(Debug)]
+pub enum PeerMsg {
     /// Raft message is the message sent between raft nodes in the same
     /// raft group. Messages need to be redirected to raftstore if target
     /// peer doesn't exist.
-    RaftMessage(InspectedRaftMessage),
-    /// Raft command is the command that is expected to be proposed by the
-    /// leader of the target raft group. If it's failed to be sent, callback
-    /// usually needs to be called before dropping in case of resource leak.
-    RaftCommand(RaftCommand<EK::Snapshot>),
-    /// Tick is periodical task. If target peer doesn't exist there is a potential
-    /// that the raft node will not work anymore.
+    RaftMessage(Box<RaftMessage>, Option<Instant>),
+    /// Query won't change any state. A typical query is KV read. In most cases,
+    /// it will be processed using lease or read index.
+    RaftQuery(RaftRequest<QueryResChannel>),
+    /// Command changes the inernal states. It will be transformed into logs and
+    /// applied on all replicas.
+    SimpleWrite(SimpleWrite),
+    UnsafeWrite(UnsafeWrite),
+    /// Command that contains admin requests.
+    AdminCommand(RaftRequest<CmdResChannel>),
+    /// Tick is periodical task. If target peer doesn't exist there is a
+    /// potential that the raft node will not work anymore.
     Tick(PeerTick),
     /// Result of applying committed entries. The message can't be lost.
-    ApplyRes {
-        res: ApplyTaskRes<EK::Snapshot>,
-    },
+    ApplyRes(ApplyRes),
+    LogsFetched(FetchedLogs),
+    SnapshotGenerated(GenSnapRes),
     /// Start the FSM.
-    Start,
+    Start(Option<Arc<ReplayWatch>>),
+    /// Messages from peer to peer in the same store
+    SplitInit(Box<SplitInit>),
+    SplitInitFinish(u64),
     /// A message only used to notify a peer.
     Noop,
+    /// A message that indicates an asynchronous write has finished.
     Persisted {
         peer_id: u64,
         ready_number: u64,
     },
+    QueryDebugInfo(DebugInfoChannel),
+    DataFlushed {
+        cf: &'static str,
+        tablet_index: u64,
+        flushed_index: u64,
+    },
+    PeerUnreachable {
+        to_peer_id: u64,
+    },
+    StoreUnreachable {
+        to_store_id: u64,
+    },
+    // A store may be tombstone. Use it with caution, it also means store not
+    // found, PD can not distinguish them now, as PD may delete tombstone stores.
+    StoreMaybeTombstone {
+        store_id: u64,
+    },
+    /// Reports whether the snapshot sending is successful or not.
+    SnapshotSent {
+        to_peer_id: u64,
+        status: raft::SnapshotStatus,
+    },
+    RequestSplit {
+        request: RequestSplit,
+        ch: CmdResChannel,
+    },
+    RefreshRegionBuckets {
+        region_epoch: RegionEpoch,
+        buckets: Vec<raftstore::store::Bucket>,
+        bucket_ranges: Option<Vec<raftstore::store::BucketRange>>,
+    },
+    RequestHalfSplit {
+        request: RequestHalfSplit,
+        ch: CmdResChannel,
+    },
+    UpdateRegionSize {
+        size: u64,
+    },
+    UpdateRegionKeys {
+        keys: u64,
+    },
+    ClearRegionSize,
+    ForceCompactLog,
+    TabletTrimmed {
+        tablet_index: u64,
+    },
+    CleanupImportSst(Box<[SstMeta]>),
+    AskCommitMerge(RaftCmdRequest),
+    AckCommitMerge {
+        index: u64,
+        target_id: u64,
+    },
+    RejectCommitMerge {
+        index: u64,
+    },
+    // From target [`Apply`] to target [`Peer`].
+    RedirectCatchUpLogs(CatchUpLogs),
+    // From target [`Peer`] to source [`Peer`].
+    CatchUpLogs(CatchUpLogs),
+    /// Capture changes of a region.
+    CaptureChange(CaptureChange),
+    LeaderCallback(QueryResChannel),
+    /// A message that used to check if a flush is happened.
+    #[cfg(feature = "testexport")]
+    WaitFlush(super::FlushChannel),
+    FlushBeforeClose {
+        tx: SyncSender<()>,
+    },
+    /// A message that used to check if a snapshot gc is happened.
+    SnapGc(Box<[TabletSnapKey]>),
+
+    /// Let a peer enters force leader state during unsafe recovery.
+    EnterForceLeaderState {
+        syncer: UnsafeRecoveryForceLeaderSyncer,
+        failed_stores: HashSet<u64>,
+    },
+    /// Let a peer exits force leader state.
+    ExitForceLeaderState,
+    /// Let a peer campaign directly after exit force leader.
+    ExitForceLeaderStateCampaign,
+    /// Wait for a peer to apply to the latest commit index.
+    UnsafeRecoveryWaitApply(UnsafeRecoveryWaitApplySyncer),
+    /// Wait for a peer to fill its status to the report.
+    UnsafeRecoveryFillOutReport(UnsafeRecoveryFillOutReportSyncer),
+    /// Wait for a peer to be initialized.
+    UnsafeRecoveryWaitInitialized(UnsafeRecoveryExecutePlanSyncer),
+    /// Destroy a peer.
+    UnsafeRecoveryDestroy(UnsafeRecoveryExecutePlanSyncer),
+    // Demote failed voter peers.
+    UnsafeRecoveryDemoteFailedVoters {
+        failed_voters: Vec<metapb::Peer>,
+        syncer: UnsafeRecoveryExecutePlanSyncer,
+    },
 }
 
-impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PeerMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
-            PeerMsg::RaftCommand(_) => write!(fmt, "Raft Command"),
-            PeerMsg::Tick(tick) => write! {
-                fmt,
-                "{:?}",
-                tick
+impl ResourceMetered for PeerMsg {}
+
+impl PeerMsg {
+    pub fn raft_query(req: RaftCmdRequest) -> (Self, QueryResSubscriber) {
+        let (ch, sub) = QueryResChannel::pair();
+        (PeerMsg::RaftQuery(RaftRequest::new(req, ch)), sub)
+    }
+
+    pub fn admin_command(req: RaftCmdRequest) -> (Self, CmdResSubscriber) {
+        let (ch, sub) = CmdResChannel::pair();
+        (PeerMsg::AdminCommand(RaftRequest::new(req, ch)), sub)
+    }
+
+    pub fn simple_write(
+        header: Box<RaftRequestHeader>,
+        data: SimpleWriteBinary,
+    ) -> (Self, CmdResSubscriber) {
+        PeerMsg::simple_write_with_opt(header, data, RaftCmdExtraOpts::default())
+    }
+
+    pub fn simple_write_with_opt(
+        header: Box<RaftRequestHeader>,
+        data: SimpleWriteBinary,
+        extra_opts: RaftCmdExtraOpts,
+    ) -> (Self, CmdResSubscriber) {
+        let (ch, sub) = CmdResChannel::pair();
+        (
+            PeerMsg::SimpleWrite(SimpleWrite {
+                send_time: Instant::now(),
+                header,
+                data,
+                ch,
+                extra_opts,
+            }),
+            sub,
+        )
+    }
+
+    pub fn unsafe_write(data: SimpleWriteBinary) -> Self {
+        PeerMsg::UnsafeWrite(UnsafeWrite {
+            send_time: Instant::now(),
+            data,
+        })
+    }
+
+    pub fn request_split(
+        epoch: metapb::RegionEpoch,
+        split_keys: Vec<Vec<u8>>,
+        source: String,
+        share_source_region_size: bool,
+    ) -> (Self, CmdResSubscriber) {
+        let (ch, sub) = CmdResChannel::pair();
+        (
+            PeerMsg::RequestSplit {
+                request: RequestSplit {
+                    epoch,
+                    split_keys,
+                    source: source.into(),
+                    share_source_region_size,
+                },
+                ch,
             },
-            PeerMsg::ApplyRes { res } => write!(fmt, "ApplyRes {:?}", res),
-            PeerMsg::Start => write!(fmt, "Startup"),
-            PeerMsg::Noop => write!(fmt, "Noop"),
-            PeerMsg::Persisted {
-                peer_id,
-                ready_number,
-            } => write!(
-                fmt,
-                "Persisted peer_id {}, ready_number {}",
-                peer_id, ready_number
-            ),
-        }
+            sub,
+        )
+    }
+
+    #[cfg(feature = "testexport")]
+    pub fn request_split_with_callback(
+        epoch: metapb::RegionEpoch,
+        split_keys: Vec<Vec<u8>>,
+        source: String,
+        f: Box<dyn FnOnce(&mut kvproto::raft_cmdpb::RaftCmdResponse) + Send>,
+    ) -> (Self, CmdResSubscriber) {
+        let (ch, sub) = CmdResChannel::with_callback(f);
+        (
+            PeerMsg::RequestSplit {
+                request: RequestSplit {
+                    epoch,
+                    split_keys,
+                    source: source.into(),
+                    share_source_region_size: false,
+                },
+                ch,
+            },
+            sub,
+        )
     }
 }
 
+#[derive(Debug)]
 pub enum StoreMsg {
-    RaftMessage(InspectedRaftMessage),
+    RaftMessage(Box<RaftMessage>),
+    SplitInit(Box<SplitInit>),
     Tick(StoreTick),
-    Start { store: metapb::Store },
+    Start,
+    StoreUnreachable {
+        to_store_id: u64,
+    },
+    AskCommitMerge(RaftCmdRequest),
+    /// A message that used to check if a flush is happened.
+    #[cfg(feature = "testexport")]
+    WaitFlush {
+        region_id: u64,
+        ch: super::FlushChannel,
+    },
+    /// Inspect the latency of raftstore.
+    LatencyInspect {
+        send_time: Instant,
+        inspector: LatencyInspector,
+    },
+    /// Send a store report for unsafe recovery.
+    UnsafeRecoveryReport(pdpb::StoreReport),
+    /// Create a peer for unsafe recovery.
+    UnsafeRecoveryCreatePeer {
+        region: metapb::Region,
+        syncer: UnsafeRecoveryExecutePlanSyncer,
+    },
 }
 
-impl fmt::Debug for StoreMsg {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            StoreMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
-            StoreMsg::Tick(tick) => write!(fmt, "StoreTick {:?}", tick),
-            StoreMsg::Start { ref store } => write!(fmt, "Start store {:?}", store),
-        }
-    }
-}
+impl ResourceMetered for StoreMsg {}

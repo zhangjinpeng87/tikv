@@ -1,7 +1,6 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(box_patterns)]
-#![feature(assert_matches)]
 
 mod channel;
 mod config;
@@ -13,8 +12,11 @@ pub mod metrics;
 mod observer;
 mod old_value;
 mod service;
+mod txn_source;
+mod types;
+mod watchdog;
 
-pub use channel::{recv_timeout, CdcEvent, MemoryQuota};
+pub use channel::{CdcEvent, recv_timeout};
 pub use config::CdcConfigManager;
 pub use delegate::Delegate;
 pub use endpoint::{CdcTxnExtraScheduler, Endpoint, Task, Validate};

@@ -1,10 +1,11 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::path::PathBuf;
+use std::{marker::PhantomData, path::PathBuf, sync::Arc};
 
+use ::encryption::DataKeyManager;
 use engine_traits::{
-    CfName, ExternalSstFileInfo, IterOptions, Iterable, Iterator, Result, SeekKey,
-    SstCompressionType, SstExt, SstReader, SstWriter, SstWriterBuilder,
+    CfName, ExternalSstFileInfo, ExternalSstFileReader, IterOptions, Iterable, Iterator,
+    RefIterable, Result, SstCompressionType, SstExt, SstReader, SstWriter, SstWriterBuilder,
 };
 
 use crate::engine::PanicEngine;
@@ -18,35 +19,42 @@ impl SstExt for PanicEngine {
 pub struct PanicSstReader;
 
 impl SstReader for PanicSstReader {
-    fn open(path: &str) -> Result<Self> {
+    fn open(path: &str, mgr: Option<Arc<DataKeyManager>>) -> Result<Self> {
         panic!()
     }
     fn verify_checksum(&self) -> Result<()> {
         panic!()
     }
-    fn iter(&self) -> Self::Iterator {
+    fn kv_count_and_size(&self) -> (u64, u64) {
         panic!()
     }
 }
 
-impl Iterable for PanicSstReader {
-    type Iterator = PanicSstReaderIterator;
+impl RefIterable for PanicSstReader {
+    type Iterator<'a> = PanicSstReaderIterator<'a>;
 
-    fn iterator_opt(&self, opts: IterOptions) -> Result<Self::Iterator> {
-        panic!()
-    }
-    fn iterator_cf_opt(&self, cf: &str, opts: IterOptions) -> Result<Self::Iterator> {
+    fn iter(&self, opts: IterOptions) -> Result<Self::Iterator<'_>> {
         panic!()
     }
 }
 
-pub struct PanicSstReaderIterator;
+pub struct PanicSstReaderIterator<'a> {
+    _phantom: PhantomData<&'a ()>,
+}
 
-impl Iterator for PanicSstReaderIterator {
-    fn seek(&mut self, key: SeekKey<'_>) -> Result<bool> {
+impl Iterator for PanicSstReaderIterator<'_> {
+    fn seek(&mut self, key: &[u8]) -> Result<bool> {
         panic!()
     }
-    fn seek_for_prev(&mut self, key: SeekKey<'_>) -> Result<bool> {
+    fn seek_for_prev(&mut self, key: &[u8]) -> Result<bool> {
+        panic!()
+    }
+
+    fn seek_to_first(&mut self) -> Result<bool> {
+        panic!()
+    }
+
+    fn seek_to_last(&mut self) -> Result<bool> {
         panic!()
     }
 
@@ -146,6 +154,12 @@ impl ExternalSstFileInfo for PanicExternalSstFileInfo {
 }
 
 pub struct PanicExternalSstFileReader;
+
+impl ExternalSstFileReader for PanicExternalSstFileReader {
+    fn reset(&mut self) -> Result<()> {
+        panic!()
+    }
+}
 
 impl std::io::Read for PanicExternalSstFileReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

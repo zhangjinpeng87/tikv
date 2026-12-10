@@ -3,9 +3,9 @@
 use std::{intrinsics::unlikely, io::Read};
 
 use crate::{
+    ErrorInner, Result,
     buffer::BufferReader,
     number::{self, NumberCodec, NumberDecoder, NumberEncoder},
-    ErrorInner, Result,
 };
 
 const MEMCMP_GROUP_SIZE: usize = 8;
@@ -21,9 +21,9 @@ impl MemComparableByteCodec {
         (src_len / MEMCMP_GROUP_SIZE + 1) * (MEMCMP_GROUP_SIZE + 1)
     }
 
-    /// Gets the length of the first encoded byte sequence in the given buffer, which is encoded in
-    /// the memory-comparable format. If the buffer is not complete, the length of buffer will be
-    /// returned.
+    /// Gets the length of the first encoded byte sequence in the given buffer,
+    /// which is encoded in the memory-comparable format. If the buffer is
+    /// not complete, the length of buffer will be returned.
     #[inline]
     fn get_first_encoded_len_internal<T: MemComparableCodecHelper>(encoded: &[u8]) -> usize {
         let mut idx = MEMCMP_GROUP_SIZE;
@@ -39,23 +39,25 @@ impl MemComparableByteCodec {
         }
     }
 
-    /// Gets the length of the first encoded byte sequence in the given buffer, which is encoded in
-    /// the ascending memory-comparable format.
+    /// Gets the length of the first encoded byte sequence in the given buffer,
+    /// which is encoded in the ascending memory-comparable format.
     pub fn get_first_encoded_len(encoded: &[u8]) -> usize {
         Self::get_first_encoded_len_internal::<Ascending>(encoded)
     }
 
-    /// Gets the length of the first encoded byte sequence in the given buffer, which is encoded in
-    /// the descending memory-comparable format.
+    /// Gets the length of the first encoded byte sequence in the given buffer,
+    /// which is encoded in the descending memory-comparable format.
     pub fn get_first_encoded_len_desc(encoded: &[u8]) -> usize {
         Self::get_first_encoded_len_internal::<Descending>(encoded)
     }
 
-    /// Encodes all bytes in the `src` into `dest` in ascending memory-comparable format.
+    /// Encodes all bytes in the `src` into `dest` in ascending
+    /// memory-comparable format.
     ///
     /// Returns the number of bytes encoded.
     ///
-    /// `dest` must not overlaps `src`, otherwise encoded results will be incorrect.
+    /// `dest` must not overlaps `src`, otherwise encoded results will be
+    /// incorrect.
     ///
     /// # Panics
     ///
@@ -99,7 +101,8 @@ impl MemComparableByteCodec {
         }
     }
 
-    /// Encodes the bytes `src[..len]` in ascending memory-comparable format in place.
+    /// Encodes the bytes `src[..len]` in ascending memory-comparable format in
+    /// place.
     ///
     /// Returns the number of bytes encoded.
     ///
@@ -125,8 +128,13 @@ impl MemComparableByteCodec {
         let padding_marker = !(padding_size as u8);
 
         unsafe {
-            let mut src_ptr = src.as_ptr().add(src_len - last_group_size);
-            let mut dest_ptr = src.as_mut_ptr().add(dest_len - (MEMCMP_GROUP_SIZE + 1));
+            // Derive both pointers from the same unique mutable reborrow so that
+            // Stacked/Tree Borrows provenance stays valid when src and dest alias
+            // (in-place encode). Calling as_ptr() then as_mut_ptr() invalidates the
+            // shared-derived pointer under Stacked Borrows; using it later is UB.
+            let base = src.as_mut_ptr();
+            let mut src_ptr = base.add(src_len - last_group_size);
+            let mut dest_ptr = base.add(dest_len - (MEMCMP_GROUP_SIZE + 1));
 
             std::ptr::copy(src_ptr, dest_ptr, last_group_size);
             std::ptr::write_bytes(dest_ptr.add(last_group_size), MEMCMP_PAD_BYTE, padding_size);
@@ -159,11 +167,13 @@ impl MemComparableByteCodec {
         }
     }
 
-    /// Encodes all bytes in the `src` into `dest` in descending memory-comparable format.
+    /// Encodes all bytes in the `src` into `dest` in descending
+    /// memory-comparable format.
     ///
     /// Returns the number of bytes encoded.
     ///
-    /// `dest` must not overlaps `src`, otherwise encoded results will be incorrect.
+    /// `dest` must not overlaps `src`, otherwise encoded results will be
+    /// incorrect.
     ///
     /// # Panics
     ///
@@ -176,7 +186,8 @@ impl MemComparableByteCodec {
         encoded_len
     }
 
-    /// Encodes the bytes `src[..len]` in descending memory-comparable format in place.
+    /// Encodes the bytes `src[..len]` in descending memory-comparable format in
+    /// place.
     ///
     /// Returns the number of bytes encoded.
     ///
@@ -189,21 +200,25 @@ impl MemComparableByteCodec {
         encoded_len
     }
 
-    /// Decodes bytes in ascending memory-comparable format in the `src` into `dest`.
+    /// Decodes bytes in ascending memory-comparable format in the `src` into
+    /// `dest`.
     ///
-    /// If there are multiple encoded byte slices in `src`, only the first one will be decoded.
+    /// If there are multiple encoded byte slices in `src`, only the first one
+    /// will be decoded.
     ///
-    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number of bytes read in
-    /// `src` and `written_bytes` is the number of bytes written in `dest`.
+    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number
+    /// of bytes read in `src` and `written_bytes` is the number of bytes
+    /// written in `dest`.
     ///
-    /// Note that actual written data may be larger than `written_bytes`. Bytes more than
-    /// `written_bytes` are junk and should be ignored.
+    /// Note that actual written data may be larger than `written_bytes`. Bytes
+    /// more than `written_bytes` are junk and should be ignored.
     ///
     /// If `src == dest`, please use `try_decode_first_in_place`.
     ///
     /// # Panics
     ///
-    /// Panics if `dest.len() < src.len()`, although actual written data may be less.
+    /// Panics if `dest.len() < src.len()`, although actual written data may be
+    /// less.
     ///
     /// When there is a panic, `dest` may contain partially written data.
     ///
@@ -223,21 +238,25 @@ impl MemComparableByteCodec {
         )
     }
 
-    /// Decodes bytes in descending memory-comparable format in the `src` into `dest`.
+    /// Decodes bytes in descending memory-comparable format in the `src` into
+    /// `dest`.
     ///
-    /// If there are multiple encoded byte slices in `src`, only the first one will be decoded.
+    /// If there are multiple encoded byte slices in `src`, only the first one
+    /// will be decoded.
     ///
-    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number of bytes read in
-    /// `src` and `written_bytes` is the number of bytes written in `dest`.
+    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number
+    /// of bytes read in `src` and `written_bytes` is the number of bytes
+    /// written in `dest`.
     ///
-    /// Note that actual written data may be larger than `written_bytes`. Bytes more than
-    /// `written_bytes` are junk and should be ignored.
+    /// Note that actual written data may be larger than `written_bytes`. Bytes
+    /// more than `written_bytes` are junk and should be ignored.
     ///
     /// If `src == dest`, please use `try_decode_first_in_place_desc`.
     ///
     /// # Panics
     ///
-    /// Panics if `dest.len() < src.len()`, although actual written data may be less.
+    /// Panics if `dest.len() < src.len()`, although actual written data may be
+    /// less.
     ///
     /// When there is a panic, `dest` may contain partially written data.
     ///
@@ -259,16 +278,17 @@ impl MemComparableByteCodec {
         Ok((read_bytes, written_bytes))
     }
 
-    /// Decodes bytes in ascending memory-comparable format in place, i.e. decoded data will
-    /// overwrite the encoded data.
+    /// Decodes bytes in ascending memory-comparable format in place, i.e.
+    /// decoded data will overwrite the encoded data.
     ///
-    /// If there are multiple encoded byte slices in `buffer`, only the first one will be decoded.
+    /// If there are multiple encoded byte slices in `buffer`, only the first
+    /// one will be decoded.
     ///
-    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number of bytes read
-    /// and `written_bytes` is the number of bytes written.
+    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number
+    /// of bytes read and `written_bytes` is the number of bytes written.
     ///
-    /// Note that actual written data may be larger than `written_bytes`. Bytes more than
-    /// `written_bytes` are junk and should be ignored.
+    /// Note that actual written data may be larger than `written_bytes`. Bytes
+    /// more than `written_bytes` are junk and should be ignored.
     ///
     /// # Errors
     ///
@@ -278,24 +298,26 @@ impl MemComparableByteCodec {
     ///
     /// When there is an error, `dest` may contain partially written data.
     pub fn try_decode_first_in_place(buffer: &mut [u8]) -> Result<(usize, usize)> {
-        Self::try_decode_first_internal::<Ascending>(
-            buffer.as_ptr(),
-            buffer.len(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-        )
+        // Derive both pointers from the same unique mutable reborrow so that
+        // Stacked/Tree Borrows provenance stays valid when src and dest alias
+        // (in-place decode). Calling as_ptr() then as_mut_ptr() invalidates the
+        // shared-derived pointer under Stacked Borrows; using it later is UB.
+        let ptr = buffer.as_mut_ptr();
+        let len = buffer.len();
+        Self::try_decode_first_internal::<Ascending>(ptr, len, ptr, len)
     }
 
-    /// Decodes bytes in descending memory-comparable format in place, i.e. decoded data will
-    /// overwrite the encoded data.
+    /// Decodes bytes in descending memory-comparable format in place, i.e.
+    /// decoded data will overwrite the encoded data.
     ///
-    /// If there are multiple encoded byte slices in `buffer`, only the first one will be decoded.
+    /// If there are multiple encoded byte slices in `buffer`, only the first
+    /// one will be decoded.
     ///
-    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number of bytes read
-    /// and `written_bytes` is the number of bytes written.
+    /// Returns `(read_bytes, written_bytes)` where `read_bytes` is the number
+    /// of bytes read and `written_bytes` is the number of bytes written.
     ///
-    /// Note that actual written data may be larger than `written_bytes`. Bytes more than
-    /// `written_bytes` are junk and should be ignored.
+    /// Note that actual written data may be larger than `written_bytes`. Bytes
+    /// more than `written_bytes` are junk and should be ignored.
     ///
     /// # Errors
     ///
@@ -305,12 +327,11 @@ impl MemComparableByteCodec {
     ///
     /// When there is an error, `dest` may contain partially written data.
     pub fn try_decode_first_in_place_desc(buffer: &mut [u8]) -> Result<(usize, usize)> {
-        let (read_bytes, written_bytes) = Self::try_decode_first_internal::<Descending>(
-            buffer.as_ptr(),
-            buffer.len(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-        )?;
+        // Same provenance fix as try_decode_first_in_place (see comment there).
+        let ptr = buffer.as_mut_ptr();
+        let len = buffer.len();
+        let (read_bytes, written_bytes) =
+            Self::try_decode_first_internal::<Descending>(ptr, len, ptr, len)?;
         Self::flip_bytes_in_place(buffer, written_bytes);
         Ok((read_bytes, written_bytes))
     }
@@ -323,10 +344,12 @@ impl MemComparableByteCodec {
     ///
     /// This function uses pointers to accept the scenario that `src == dest`.
     ///
-    /// This function also uses generics to specialize different code path for ascending and
-    /// descending decoding, which performs better than inlining a flag.
+    /// This function also uses generics to specialize different code path for
+    /// ascending and descending decoding, which performs better than
+    /// inlining a flag.
     ///
-    /// Please refer to `try_decode_first` for the meaning of return values, panics and errors.
+    /// Please refer to `try_decode_first` for the meaning of return values,
+    /// panics and errors.
     #[inline]
     fn try_decode_first_internal<T: MemComparableCodecHelper>(
         mut src_ptr: *const u8,
@@ -395,7 +418,8 @@ impl MemComparableByteCodec {
 trait MemComparableCodecHelper {
     const PADDING: [u8; MEMCMP_GROUP_SIZE];
 
-    /// Given a raw padding size byte, interprets the padding size according to correct order.
+    /// Given a raw padding size byte, interprets the padding size according to
+    /// correct order.
     fn parse_padding_size(raw_marker: u8) -> usize;
 }
 
@@ -476,8 +500,9 @@ impl<T: BufferReader> MemComparableByteDecoder for T {}
 pub struct CompactByteCodec;
 
 impl CompactByteCodec {
-    /// Gets the length of the first encoded byte sequence in the given buffer, which is encoded in
-    /// the compact format. If the buffer is not complete, the length of buffer will be returned.
+    /// Gets the length of the first encoded byte sequence in the given buffer,
+    /// which is encoded in the compact format. If the buffer is not complete,
+    /// the length of buffer will be returned.
     pub fn get_first_encoded_len(encoded: &[u8]) -> usize {
         let result = NumberCodec::try_decode_var_i64(encoded);
         match result {
@@ -739,7 +764,7 @@ mod tests {
         for (exp, encoded) in cases {
             let mut path = env::temp_dir();
             path.push("read-compact-codec-file");
-            fs::write(&path, &encoded).unwrap();
+            fs::write(&path, encoded).unwrap();
             let f = File::open(&path).unwrap();
             let mut rdr = BufReader::new(f);
             let decoded = rdr.read_compact_bytes().unwrap();
@@ -942,6 +967,86 @@ mod tests {
         }
     }
 
+    /// Miri soundness regression for in-place encode aliasing UB.
+    ///
+    /// # Unsoundness (pre-fix)
+    ///
+    /// `encode_all_in_place` is a **safe** API. Pre-fix it did:
+    ///
+    /// ```ignore
+    /// let mut src_ptr = src.as_ptr().add(...);
+    /// let mut dest_ptr = src.as_mut_ptr().add(...);
+    /// std::ptr::copy(src_ptr, dest_ptr, ...);
+    /// ```
+    ///
+    /// Under Stacked Borrows, `as_mut_ptr()` invalidates the SharedReadOnly tag
+    /// from `as_ptr()`. The following `ptr::copy` reads via the invalidated
+    /// pointer → UB. Any safe caller with a valid buffer can trigger it
+    /// (library unsoundness). `encode_all_in_place_desc` is affected
+    /// transitively.
+    ///
+    /// # How this test proves it
+    ///
+    /// Under Miri with the pre-fix code this test fails with:
+    /// `Undefined Behavior: ... tag does not exist in the borrow stack`
+    /// at `ptr::copy` in `encode_all_in_place`, with help tags created at
+    /// `as_ptr()` and invalidated at `as_mut_ptr()`.
+    ///
+    /// With the fix (both pointers from one `as_mut_ptr()` base), Miri accepts
+    /// the test and we assert bitwise equality with non-in-place
+    /// `encode_all`.
+    ///
+    /// Run: `cargo +nightly miri test -p codec --
+    /// miri_soundness_encode_all_in_place`
+    #[test]
+    fn miri_soundness_encode_all_in_place() {
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"\x00",
+            b"abc",
+            b"\x01\x02\x03\x04\x05\x06\x07",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x09",
+            &[0xA5; 64],
+            &[0x3C; 100],
+        ];
+
+        for &payload in payloads {
+            let enc_len = MemComparableByteCodec::encoded_len(payload.len());
+
+            // ascending in-place vs non-in-place
+            {
+                let mut expected = vec![0; enc_len];
+                let n_exp = MemComparableByteCodec::encode_all(payload, expected.as_mut_slice());
+                assert_eq!(n_exp, enc_len);
+
+                let mut buf = vec![0; enc_len];
+                buf[..payload.len()].copy_from_slice(payload);
+                let n =
+                    MemComparableByteCodec::encode_all_in_place(buf.as_mut_slice(), payload.len());
+                assert_eq!(n, enc_len);
+                assert_eq!(&buf[..n], &expected[..n_exp]);
+            }
+            // descending in-place vs non-in-place
+            {
+                let mut expected = vec![0; enc_len];
+                let n_exp =
+                    MemComparableByteCodec::encode_all_desc(payload, expected.as_mut_slice());
+                assert_eq!(n_exp, enc_len);
+
+                let mut buf = vec![0; enc_len];
+                buf[..payload.len()].copy_from_slice(payload);
+                let n = MemComparableByteCodec::encode_all_in_place_desc(
+                    buf.as_mut_slice(),
+                    payload.len(),
+                );
+                assert_eq!(n, enc_len);
+                assert_eq!(&buf[..n], &expected[..n_exp]);
+            }
+        }
+    }
+
     #[test]
     fn test_memcmp_encode_all_panic() {
         let cases = vec![(0, 0), (0, 7), (0, 8), (7, 8), (8, 9), (8, 17)];
@@ -951,7 +1056,7 @@ mod tests {
             let result = panic_hook::recover_safe(move || {
                 let _ = MemComparableByteCodec::encode_all(src.as_slice(), dest.as_mut_slice());
             });
-            assert!(result.is_err());
+            result.unwrap_err();
 
             let mut src_in_place = vec![0; dest_len];
             let result = panic_hook::recover_safe(move || {
@@ -960,7 +1065,7 @@ mod tests {
                     src_len,
                 );
             });
-            assert!(result.is_err());
+            result.unwrap_err();
         }
     }
 
@@ -968,8 +1073,9 @@ mod tests {
     fn test_memcmp_try_decode_first() {
         use super::MEMCMP_GROUP_SIZE as N;
 
-        // We have ensured correctness in `test_memcmp_encode_all`, so we use `encode_all` to
-        // generate fixtures in different length, used for decoding.
+        // We have ensured correctness in `test_memcmp_encode_all`, so we use
+        // `encode_all` to generate fixtures in different length, used for
+        // decoding.
 
         fn do_test(
             is_desc: bool,
@@ -1120,7 +1226,7 @@ mod tests {
                 invalid_src.as_slice(),
                 dest.as_mut_slice(),
             );
-            assert!(result.is_err());
+            result.unwrap_err();
         }
     }
 
@@ -1141,12 +1247,86 @@ mod tests {
                         dest.as_mut_slice(),
                     );
                 });
-                assert!(result.is_err());
+                result.unwrap_err();
             }
             {
                 let mut dest = vec![0; src.len()];
                 MemComparableByteCodec::try_decode_first(src.as_slice(), dest.as_mut_slice())
                     .unwrap();
+            }
+        }
+    }
+
+    /// Miri soundness regression for in-place decode aliasing UB.
+    ///
+    /// # Unsoundness (pre-fix)
+    ///
+    /// `try_decode_first_in_place` / `_desc` are **safe** APIs. Pre-fix they
+    /// did:
+    ///
+    /// ```ignore
+    /// try_decode_first_internal(buffer.as_ptr(), len, buffer.as_mut_ptr(), len)
+    /// ```
+    ///
+    /// Under Stacked Borrows, `as_mut_ptr()` invalidates the SharedReadOnly tag
+    /// from `as_ptr()`. The internal `ptr::copy` then reads via the
+    /// invalidated pointer → UB. Any safe caller of this public API could
+    /// trigger it (library unsoundness).
+    ///
+    /// # How this test proves it
+    ///
+    /// Under Miri with the pre-fix code this test fails with:
+    /// `Undefined Behavior: ... tag does not exist in the borrow stack`
+    /// pointing at `ptr::copy` in `try_decode_first_internal`, with help tags
+    /// created at `as_ptr()` and invalidated at `as_mut_ptr()`.
+    ///
+    /// With the fix (both pointers from one `as_mut_ptr()`), Miri accepts the
+    /// test.
+    ///
+    /// Run: `cargo +nightly miri test -p codec --
+    /// miri_soundness_try_decode_first_in_place`
+    #[test]
+    fn miri_soundness_try_decode_first_in_place() {
+        // Cover empty, partial group, full group(s), multi-group — all in-place.
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"\x00",
+            b"abc",
+            b"\x01\x02\x03\x04\x05\x06\x07",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00", // exactly one group of data
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x09",
+            &[0xA5; 64],
+            &[0x3C; 100],
+        ];
+
+        for &payload in payloads {
+            // ascending in-place
+            {
+                let mut encoded = vec![0; MemComparableByteCodec::encoded_len(payload.len())];
+                let n = MemComparableByteCodec::encode_all(payload, encoded.as_mut_slice());
+                assert_eq!(n, encoded.len());
+
+                let mut buf = encoded.clone();
+                let (read, written) =
+                    MemComparableByteCodec::try_decode_first_in_place(buf.as_mut_slice()).unwrap();
+                assert_eq!(read, encoded.len());
+                assert_eq!(written, payload.len());
+                assert_eq!(&buf[..written], payload);
+            }
+            // descending in-place
+            {
+                let mut encoded = vec![0; MemComparableByteCodec::encoded_len(payload.len())];
+                let n = MemComparableByteCodec::encode_all_desc(payload, encoded.as_mut_slice());
+                assert_eq!(n, encoded.len());
+
+                let mut buf = encoded.clone();
+                let (read, written) =
+                    MemComparableByteCodec::try_decode_first_in_place_desc(buf.as_mut_slice())
+                        .unwrap();
+                assert_eq!(read, encoded.len());
+                assert_eq!(written, payload.len());
+                assert_eq!(&buf[..written], payload);
             }
         }
     }
@@ -1225,7 +1405,10 @@ mod benches {
             let src_ptr_end = src_ptr.add(src.len());
             let dest_ptr_end = dest_ptr.add(dest.len());
 
-            while src_ptr <= src_ptr_end {
+            // Same group loop as before, but never advance src after the empty
+            // terminator group (remaining==0). That advance was past one-past-the-end
+            // and is UB (same class as tikv#7751). See break conditions below.
+            loop {
                 // We needs to write GROUP_SIZE + 1 bytes then, so we assert a bound.
                 assert!(
                     dest_ptr.add(super::MEMCMP_GROUP_SIZE + 1) <= dest_ptr_end,
@@ -1245,15 +1428,89 @@ mod benches {
                         padding_size,
                     );
                 }
-                src_ptr = src_ptr.add(super::MEMCMP_GROUP_SIZE);
                 dest_ptr = dest_ptr.add(super::MEMCMP_GROUP_SIZE);
 
                 let padding_marker = !(padding_size as u8);
                 dest_ptr.write(padding_marker);
                 dest_ptr = dest_ptr.add(1);
+
+                // Termination rules for mem-comparable groups:
+                // - remaining == 0: we just wrote the empty all-padding terminator → done
+                // - remaining < GROUP_SIZE: last data group had padding > 0 → done
+                // - remaining == GROUP_SIZE: last data group had padding 0 (marker 0xFF); still
+                //   need one more iteration for the empty terminator. Advance to end
+                //   (one-past-the-end is allowed); do NOT advance again after remaining==0.
+                // - remaining > GROUP_SIZE: more full groups remain
+                //
+                // Pre-fix always did src_ptr.add(GROUP_SIZE) after every group, including
+                // after remaining==0, which steps past one-past-the-end → UB under Miri.
+                if remaining_size == 0 || remaining_size < super::MEMCMP_GROUP_SIZE {
+                    break;
+                }
+                src_ptr = src_ptr.add(super::MEMCMP_GROUP_SIZE);
             }
 
             dest_ptr.offset_from(dest.as_mut_ptr()) as usize
+        }
+    }
+
+    /// Miri soundness regression for OOB `ptr::add` in the naive encode helper.
+    ///
+    /// # Unsoundness (pre-fix)
+    ///
+    /// The naive loop always advanced `src_ptr` by `MEMCMP_GROUP_SIZE` after
+    /// every group, including the final padded group:
+    ///
+    /// ```ignore
+    /// while src_ptr <= src_ptr_end {
+    ///     // encode group ...
+    ///     src_ptr = src_ptr.add(MEMCMP_GROUP_SIZE); // can go past one-past-the-end
+    /// }
+    /// ```
+    ///
+    /// The unconditional advance is UB for **every** input length: after the
+    /// final group (empty terminator or padded partial group) `add(8)` steps
+    /// past one-past-the-end of the source allocation, and for the empty input
+    /// it offsets a dangling pointer. Both violate Rust's in-bounds pointer
+    /// arithmetic rules (same class as historical codec Miri bugs / #7751).
+    /// Intermediate OOB pointers are UB even without a later load/store.
+    ///
+    /// # How this test proves it
+    ///
+    /// Under Miri with the pre-fix code this test fails at
+    /// `src_ptr.add(MEMCMP_GROUP_SIZE)` with
+    /// `Undefined Behavior: in-bounds pointer arithmetic failed`
+    /// (a dangling-pointer offset for the empty input, or a pointer
+    /// "at or beyond the end of the allocation" for non-empty inputs).
+    ///
+    /// Multiples of `MEMCMP_GROUP_SIZE` (8) additionally exercise the empty
+    /// terminator group that follows a full final data group; every case
+    /// asserts equality with production `encode_all`.
+    ///
+    /// Run: `cargo +nightly miri test -p codec --
+    /// miri_soundness_mem_comparable_encode_all_naive`
+    #[test]
+    fn miri_soundness_mem_comparable_encode_all_naive() {
+        // Every length triggers the pre-fix OOB advance (0 via a dangling
+        // pointer, the rest by stepping past one-past-the-end). Multiples of 8
+        // also exercise the empty terminator group, non-multiples the final
+        // padded partial group.
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 64, 1000] {
+            let src = vec![0xABu8; len];
+            let enc_len = super::MemComparableByteCodec::encoded_len(len);
+            let mut dest = vec![0u8; enc_len];
+            let n = mem_comparable_encode_all_naive(src.as_slice(), dest.as_mut_slice());
+
+            let mut expected = vec![0u8; enc_len];
+            let e =
+                super::MemComparableByteCodec::encode_all(src.as_slice(), expected.as_mut_slice());
+            assert_eq!(n, e, "naive encoded length mismatch for len={}", len);
+            assert_eq!(
+                &dest[..n],
+                &expected[..e],
+                "naive encoded bytes mismatch for len={}",
+                len
+            );
         }
     }
 
@@ -1353,6 +1610,9 @@ mod benches {
             }
 
             if desc {
+                // SEE: https://github.com/rust-lang/rust-clippy/issues/14685
+                // We can remove this after upgrading to a newer toolchain.
+                #[allow(clippy::manual_slice_fill)]
                 for k in &mut key {
                     *k = !*k;
                 }

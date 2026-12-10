@@ -9,21 +9,27 @@ use std::{
     path::{Path, PathBuf},
     str::{self, FromStr},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use chrono::{
+    DateTime, FixedOffset, Local, NaiveTime, TimeZone, Timelike,
+    format::{self, Fixed, Item, Parsed},
+};
+pub use heck::KebabCase;
 use online_config::ConfigValue;
 use serde::{
-    de::{self, Unexpected, Visitor},
     Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, Unexpected, Visitor},
 };
+use serde_json::Value;
 use thiserror::Error;
 
 use super::time::Instant;
-use crate::slow_log;
+use crate::{slow_log, sys::SysQuota};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -59,7 +65,7 @@ const MINUTE: u64 = SECOND * TIME_MAGNITUDE_2;
 const HOUR: u64 = MINUTE * TIME_MAGNITUDE_2;
 const DAY: u64 = HOUR * TIME_MAGNITUDE_3;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogFormat {
     Text,
@@ -123,6 +129,13 @@ impl Div<ReadableSize> for ReadableSize {
     }
 }
 
+impl Sub<ReadableSize> for ReadableSize {
+    type Output = ReadableSize;
+    fn sub(self, rhs: ReadableSize) -> Self::Output {
+        ReadableSize(self.0 - rhs.0)
+    }
+}
+
 impl Mul<u64> for ReadableSize {
     type Output = ReadableSize;
 
@@ -131,28 +144,35 @@ impl Mul<u64> for ReadableSize {
     }
 }
 
+impl fmt::Display for ReadableSize {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.0;
+        if size == 0 {
+            write!(f, "{}KiB", size)
+        } else if size.is_multiple_of(PIB) {
+            write!(f, "{}PiB", size / PIB)
+        } else if size.is_multiple_of(TIB) {
+            write!(f, "{}TiB", size / TIB)
+        } else if size.is_multiple_of(GIB) {
+            write!(f, "{}GiB", size / GIB)
+        } else if size.is_multiple_of(MIB) {
+            write!(f, "{}MiB", size / MIB)
+        } else if size.is_multiple_of(KIB) {
+            write!(f, "{}KiB", size / KIB)
+        } else {
+            write!(f, "{}B", size)
+        }
+    }
+}
+
 impl Serialize for ReadableSize {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let size = self.0;
         let mut buffer = String::new();
-        if size == 0 {
-            write!(buffer, "{}KiB", size).unwrap();
-        } else if size % PIB == 0 {
-            write!(buffer, "{}PiB", size / PIB).unwrap();
-        } else if size % TIB == 0 {
-            write!(buffer, "{}TiB", size / TIB).unwrap();
-        } else if size % GIB == 0 {
-            write!(buffer, "{}GiB", size / GIB).unwrap();
-        } else if size % MIB == 0 {
-            write!(buffer, "{}MiB", size / MIB).unwrap();
-        } else if size % KIB == 0 {
-            write!(buffer, "{}KiB", size / KIB).unwrap();
-        } else {
-            write!(buffer, "{}B", size).unwrap();
-        }
+        write!(buffer, "{}", self).unwrap();
         serializer.serialize_str(&buffer)
     }
 }
@@ -164,11 +184,11 @@ impl FromStr for ReadableSize {
     fn from_str(s: &str) -> Result<ReadableSize, String> {
         let size_str = s.trim();
         if size_str.is_empty() {
-            return Err(format!("{:?} is not a valid size.", s));
+            return Err(format!("{s:?} is not a valid size."));
         }
 
         if !size_str.is_ascii() {
-            return Err(format!("ASCII string is expected, but got {:?}", s));
+            return Err(format!("ASCII string is expected, but got {s:?}"));
         }
 
         // size: digits and '.' as decimal separator
@@ -198,15 +218,14 @@ impl FromStr for ReadableSize {
             }
             _ => {
                 return Err(format!(
-                    "only B, KB, KiB, MB, MiB, GB, GiB, TB, TiB, PB, and PiB are supported: {:?}",
-                    s
+                    "only B, KB, KiB, MB, MiB, GB, GiB, TB, TiB, PB, and PiB are supported: {s:?}"
                 ));
             }
         };
 
         match size.parse::<f64>() {
             Ok(n) => Ok(ReadableSize((n * unit as f64) as u64)),
-            Err(_) => Err(format!("invalid size string: {:?}", s)),
+            Err(_) => Err(format!("invalid size string: {s:?}")),
         }
     }
 }
@@ -218,7 +237,7 @@ impl<'de> Deserialize<'de> for ReadableSize {
     {
         struct SizeVisitor;
 
-        impl<'de> Visitor<'de> for SizeVisitor {
+        impl Visitor<'_> for SizeVisitor {
             type Value = ReadableSize;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -255,7 +274,147 @@ impl<'de> Deserialize<'de> for ReadableSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+/// A size value that can also be specified as a percentage of system memory.
+///
+/// Unlike `ReadableSize`, this type accepts percentage strings like `"45%"`
+/// in TOML, which are resolved against system memory.
+/// This is only appropriate for memory-proportional config fields like
+/// `memory-usage-limit` and `storage.block-cache.capacity`.
+#[derive(Clone, Debug, Copy, PartialEq, PartialOrd, Default)]
+pub struct ReadableSizeOrPercent(pub u64);
+
+impl From<ReadableSizeOrPercent> for ConfigValue {
+    fn from(size: ReadableSizeOrPercent) -> ConfigValue {
+        ConfigValue::Size(size.0)
+    }
+}
+
+impl From<ConfigValue> for ReadableSizeOrPercent {
+    fn from(c: ConfigValue) -> ReadableSizeOrPercent {
+        if let ConfigValue::Size(s) = c {
+            ReadableSizeOrPercent(s)
+        } else {
+            panic!("expect: ConfigValue::Size, got: {:?}", c);
+        }
+    }
+}
+
+impl From<ReadableSize> for ReadableSizeOrPercent {
+    fn from(s: ReadableSize) -> ReadableSizeOrPercent {
+        ReadableSizeOrPercent(s.0)
+    }
+}
+
+impl From<ReadableSizeOrPercent> for ReadableSize {
+    fn from(s: ReadableSizeOrPercent) -> ReadableSize {
+        ReadableSize(s.0)
+    }
+}
+
+impl ReadableSizeOrPercent {
+    pub const fn kb(count: u64) -> Self {
+        Self(count * KIB)
+    }
+
+    pub const fn mb(count: u64) -> Self {
+        Self(count * MIB)
+    }
+
+    pub const fn gb(count: u64) -> Self {
+        Self(count * GIB)
+    }
+
+    pub const fn as_mb(self) -> u64 {
+        self.0 / MIB
+    }
+}
+
+impl fmt::Display for ReadableSizeOrPercent {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ReadableSize(self.0).fmt(f)
+    }
+}
+
+impl Serialize for ReadableSizeOrPercent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        ReadableSize(self.0).serialize(serializer)
+    }
+}
+
+impl FromStr for ReadableSizeOrPercent {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<ReadableSizeOrPercent, String> {
+        let size_str = s.trim();
+        // Check for percentage suffix
+        if let Some(num_str) = size_str.strip_suffix('%') {
+            let num_str = num_str.trim();
+            return match num_str.parse::<f64>() {
+                Ok(n) if (0.0..=100.0).contains(&n) => {
+                    let total_mem = SysQuota::memory_limit_in_bytes();
+                    let ratio = n / 100.0;
+                    Ok(ReadableSizeOrPercent((total_mem as f64 * ratio) as u64))
+                }
+                Ok(n) => Err(format!(
+                    "percentage value must be between 0 and 100, got {n}: {s:?}"
+                )),
+                Err(_) => Err(format!("invalid size string: {s:?}")),
+            };
+        }
+        // Delegate to ReadableSize for absolute values
+        ReadableSize::from_str(s).map(|rs| ReadableSizeOrPercent(rs.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for ReadableSizeOrPercent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SizeOrPercentVisitor;
+
+        impl Visitor<'_> for SizeOrPercentVisitor {
+            type Value = ReadableSizeOrPercent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("valid size or percentage")
+            }
+
+            fn visit_i64<E>(self, size: i64) -> Result<ReadableSizeOrPercent, E>
+            where
+                E: de::Error,
+            {
+                if size >= 0 {
+                    self.visit_u64(size as u64)
+                } else {
+                    Err(E::invalid_value(Unexpected::Signed(size), &self))
+                }
+            }
+
+            fn visit_u64<E>(self, size: u64) -> Result<ReadableSizeOrPercent, E>
+            where
+                E: de::Error,
+            {
+                Ok(ReadableSizeOrPercent(size))
+            }
+
+            fn visit_str<E>(self, size_str: &str) -> Result<ReadableSizeOrPercent, E>
+            where
+                E: de::Error,
+            {
+                size_str.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(SizeOrPercentVisitor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Default)]
 pub struct ReadableDuration(pub Duration);
 
 impl Add for ReadableDuration {
@@ -322,17 +481,13 @@ impl From<ReadableDuration> for Duration {
 
 impl From<ReadableDuration> for ConfigValue {
     fn from(duration: ReadableDuration) -> ConfigValue {
-        ConfigValue::Duration(duration.0.as_millis() as u64)
+        ConfigValue::Duration(duration.0)
     }
 }
 
 impl From<ConfigValue> for ReadableDuration {
     fn from(d: ConfigValue) -> ReadableDuration {
-        if let ConfigValue::Duration(d) = d {
-            ReadableDuration(Duration::from_millis(d))
-        } else {
-            panic!("expect: ConfigValue::Duration, got: {:?}", d);
-        }
+        ReadableDuration(Duration::from(d))
     }
 }
 
@@ -384,13 +539,15 @@ impl FromStr for ReadableDuration {
         if dur.is_sign_negative() {
             return Err("duration should be positive.".to_owned());
         }
-        let secs = dur as u64 / SECOND as u64;
-        let micros = (dur as u64 % SECOND as u64) as u32 * 1_000;
+        let secs = dur as u64 / SECOND;
+        let micros = (dur as u64 % SECOND) as u32 * 1_000;
         Ok(ReadableDuration(Duration::new(secs, micros)))
     }
 }
 
 impl ReadableDuration {
+    pub const ZERO: ReadableDuration = ReadableDuration(Duration::ZERO);
+
     pub const fn micros(micros: u64) -> ReadableDuration {
         ReadableDuration(Duration::from_micros(micros))
     }
@@ -495,7 +652,7 @@ impl<'de> Deserialize<'de> for ReadableDuration {
     {
         struct DurVisitor;
 
-        impl<'de> Visitor<'de> for DurVisitor {
+        impl Visitor<'_> for DurVisitor {
             type Value = ReadableDuration;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -511,6 +668,181 @@ impl<'de> Deserialize<'de> for ReadableDuration {
         }
 
         deserializer.deserialize_str(DurVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Copy, PartialEq)]
+pub struct ReadableOffsetTime(pub NaiveTime, pub FixedOffset);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct ReadableSchedule(pub Vec<ReadableOffsetTime>);
+
+impl From<ReadableSchedule> for ConfigValue {
+    fn from(otv: ReadableSchedule) -> ConfigValue {
+        ConfigValue::Schedule(
+            otv.0
+                .into_iter()
+                .map(|offset_time| offset_time.to_string())
+                .collect(),
+        )
+    }
+}
+
+impl From<ConfigValue> for ReadableSchedule {
+    fn from(c: ConfigValue) -> ReadableSchedule {
+        if let ConfigValue::Schedule(otv) = c {
+            ReadableSchedule(
+                otv.into_iter()
+                    .map(|s| ReadableOffsetTime::from_str(s.as_str()).unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            panic!("expect: ConfigValue::Schedule, got: {:?}", c)
+        }
+    }
+}
+
+impl ReadableSchedule {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn is_scheduled_this_hour<Tz: TimeZone>(&self, datetime: &DateTime<Tz>) -> bool {
+        self.0.iter().any(|time| time.hour_matches(datetime))
+    }
+
+    pub fn is_scheduled_this_hour_minute<Tz: TimeZone>(&self, datetime: &DateTime<Tz>) -> bool {
+        self.0
+            .iter()
+            .any(|time| time.hour_minutes_matches(datetime))
+    }
+}
+
+fn parse_string_to_vec(input: &str) -> Result<Vec<String>, String> {
+    let value: Value = serde_json::from_str(input).unwrap();
+
+    if let Value::Array(arr) = value {
+        return Ok(arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect());
+    }
+
+    Err(format!("{:?} cannot be parsed to vec", input))
+}
+
+impl FromStr for ReadableSchedule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        Ok(ReadableSchedule(
+            parse_string_to_vec(s)?
+                .into_iter()
+                .map(|s| ReadableOffsetTime::from_str(s.as_str()))
+                .try_collect()?,
+        ))
+    }
+}
+
+impl FromStr for ReadableOffsetTime {
+    type Err = String;
+
+    fn from_str(ot_str: &str) -> Result<ReadableOffsetTime, String> {
+        let (time, offset) = if let Some((time_str, offset_str)) = ot_str.split_once(' ') {
+            let time = NaiveTime::parse_from_str(time_str, "%H:%M").map_err(|e| e.to_string())?;
+            let offset = parse_offset(offset_str)?;
+            (time, offset)
+        } else {
+            let time = NaiveTime::parse_from_str(ot_str, "%H:%M").map_err(|e| e.to_string())?;
+            (time, local_offset())
+        };
+        Ok(ReadableOffsetTime(time, offset))
+    }
+}
+
+/// Returns the `FixedOffset` for the timezone this `tikv` server has been
+/// configured to use.
+fn local_offset() -> FixedOffset {
+    let &offset = Local::now().offset();
+    offset
+}
+
+/// Parses the offset specified by `str`.
+/// Note: `FixedOffset` in latest `chrono` implements `FromStr`. Once we are
+/// able to upgrade to it (`components/tidb_query_datatype` requires a large
+/// refactoring that is outside the scope of this PR), we can remove this
+/// method.
+fn parse_offset(offset_str: &str) -> Result<FixedOffset, String> {
+    let mut parsed = Parsed::new();
+    format::parse(
+        &mut parsed,
+        offset_str,
+        [Item::Fixed(Fixed::TimezoneOffsetZ)].iter(),
+    )
+    .map_err(|e| e.to_string())?;
+    parsed.to_fixed_offset().map_err(|e| e.to_string())
+}
+
+impl fmt::Display for ReadableOffsetTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.0.format("%H:%M"), self.1)
+    }
+}
+
+impl ReadableOffsetTime {
+    /// Converts `datetime` from `Tz` to the same timezone as this instance and
+    /// returns `true` if the hour of the day is matches hour of this
+    /// instance.
+    pub fn hour_matches<Tz: TimeZone>(&self, datetime: &DateTime<Tz>) -> bool {
+        self.convert_to_this_offset(datetime).hour() == self.0.hour()
+    }
+
+    /// Converts `datetime` from `Tz` to the same timezone as this instance and
+    /// returns `true` if hours and minutes match this instance.
+    pub fn hour_minutes_matches<Tz: TimeZone>(&self, datetime: &DateTime<Tz>) -> bool {
+        let time = self.convert_to_this_offset(datetime);
+        time.hour() == self.0.hour() && time.minute() == self.0.minute()
+    }
+
+    fn convert_to_this_offset<Tz: TimeZone>(&self, datetime: &DateTime<Tz>) -> NaiveTime {
+        datetime.with_timezone(&self.1).time()
+    }
+}
+
+impl Serialize for ReadableOffsetTime {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut buffer = String::new();
+        write!(buffer, "{}", self).unwrap();
+        serializer.serialize_str(&buffer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReadableOffsetTime {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OffTimeVisitor;
+
+        impl Visitor<'_> for OffTimeVisitor {
+            type Value = ReadableOffsetTime;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("valid duration")
+            }
+
+            fn visit_str<E>(self, off_time_str: &str) -> Result<ReadableOffsetTime, E>
+            where
+                E: de::Error,
+            {
+                off_time_str.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(OffTimeVisitor)
     }
 }
 
@@ -539,7 +871,8 @@ pub fn normalize_path<P: AsRef<Path>>(path: P) -> PathBuf {
     ret
 }
 
-/// Normalizes the path and canonicalizes its longest physically existing sub-path.
+/// Normalizes the path and canonicalizes its longest physically existing
+/// sub-path.
 fn canonicalize_non_existing_path<P: AsRef<Path>>(path: P) -> std::io::Result<PathBuf> {
     fn try_canonicalize_normalized_path(path: &Path) -> std::io::Result<PathBuf> {
         use std::path::Component;
@@ -591,7 +924,8 @@ fn canonicalize_non_existing_path<P: AsRef<Path>>(path: P) -> std::io::Result<Pa
     try_canonicalize_normalized_path(&normalize_path(path))
 }
 
-/// Normalizes the path and canonicalizes its longest physically existing sub-path.
+/// Normalizes the path and canonicalizes its longest physically existing
+/// sub-path.
 fn canonicalize_imp<P: AsRef<Path>>(path: P) -> std::io::Result<PathBuf> {
     match path.as_ref().canonicalize() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => canonicalize_non_existing_path(path),
@@ -637,6 +971,9 @@ pub fn ensure_dir_exist(path: &str) -> Result<(), Box<dyn Error>> {
 
 #[cfg(unix)]
 pub fn check_max_open_fds(expect: u64) -> Result<(), ConfigError> {
+    #[cfg(target_os = "freebsd")]
+    let expect = expect as i64;
+
     use std::mem;
 
     unsafe {
@@ -714,7 +1051,8 @@ mod check_kernel {
         Ok(())
     }
 
-    /// `check_kernel_params` checks kernel parameters, following are checked so far:
+    /// `check_kernel_params` checks kernel parameters, following are checked so
+    /// far:
     ///   - `net.core.somaxconn` should be greater or equal to 32768.
     ///   - `net.ipv4.tcp_syncookies` should be 0
     ///   - `vm.swappiness` shoud be 0
@@ -772,7 +1110,7 @@ mod check_data_dir {
 
     use lazy_static::lazy_static;
 
-    use super::{canonicalize_path, ConfigError};
+    use super::{ConfigError, canonicalize_path};
 
     #[derive(Debug, Default)]
     struct FsInfo {
@@ -809,7 +1147,7 @@ mod check_data_dir {
                 }
                 let ent = &*ent;
                 let cur_dir = CStr::from_ptr(ent.mnt_dir).to_str().unwrap();
-                if path.starts_with(&cur_dir) && cur_dir.len() >= fs.mnt_dir.len() {
+                if path.starts_with(cur_dir) && cur_dir.len() >= fs.mnt_dir.len() {
                     fs.tp = CStr::from_ptr(ent.mnt_type).to_str().unwrap().to_owned();
                     fs.opts = CStr::from_ptr(ent.mnt_opts).to_str().unwrap().to_owned();
                     fs.fsname = CStr::from_ptr(ent.mnt_fsname).to_str().unwrap().to_owned();
@@ -839,7 +1177,7 @@ mod check_data_dir {
         let block_dir = "/sys/block";
         let mut device_dir = format!("{}/{}", block_dir, dev);
         if !Path::new(&device_dir).exists() {
-            let dir = fs::read_dir(&block_dir).map_err(|e| {
+            let dir = fs::read_dir(block_dir).map_err(|e| {
                 ConfigError::FileSystem(format!(
                     "{}: read block dir {:?} failed: {:?}",
                     op, block_dir, e
@@ -934,21 +1272,20 @@ securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
 
             // not found
             let f2 = get_fs_info("/tmp", &mnt_file);
-            assert!(f2.is_err());
+            f2.unwrap_err();
         }
 
         #[test]
         fn test_get_rotational_info() {
             // test device not exist
             let ret = get_rotational_info("/dev/invalid");
-            assert!(ret.is_err());
+            ret.unwrap_err();
         }
 
         #[test]
         fn test_check_data_dir() {
             // test invalid data_path
-            let ret = check_data_dir("/sys/invalid", "/proc/mounts");
-            assert!(ret.is_err());
+            check_data_dir("/sys/invalid", "/proc/mounts").unwrap_err();
             // get real path's fs_info
             let tmp_dir = Builder::new()
                 .prefix("test-check-data-dir")
@@ -959,13 +1296,15 @@ securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
             let fs_info = get_fs_info(&data_path, "/proc/mounts").unwrap();
 
             // data_path may not mounted on a normal device on container
-            if !fs_info.fsname.starts_with("/dev") {
+            // /proc/mounts may contain host's device, which is not accessible in container.
+            if Path::new("/.dockerenv").exists()
+                && (!fs_info.fsname.starts_with("/dev") || !Path::new(&fs_info.fsname).exists())
+            {
                 return;
             }
 
             // test with real path
-            let ret = check_data_dir(&data_path, "/proc/mounts");
-            assert!(ret.is_ok());
+            check_data_dir(&data_path, "/proc/mounts").unwrap();
 
             // test with device mapper
             // get real_path's rotational info
@@ -985,8 +1324,7 @@ securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
             let mnt_file = format!("{}/mnt.txt", tmp_dir.path().display());
             create_file(&mnt_file, mninfo.as_bytes());
             // check info
-            let res = check_data_dir(&data_path, &mnt_file);
-            assert!(res.is_ok());
+            check_data_dir(&data_path, &mnt_file).unwrap();
             // check rotational info
             let get = get_rotational_info(&tmp_device).unwrap();
             assert_eq!(expect, get);
@@ -1034,7 +1372,8 @@ fn get_file_count(data_path: &str, extension: &str) -> Result<usize, ConfigError
     Ok(file_count)
 }
 
-// check dir is empty of file with certain extension, empty string for any extension.
+// check dir is empty of file with certain extension, empty string for any
+// extension.
 pub fn check_data_dir_empty(data_path: &str, extension: &str) -> Result<(), ConfigError> {
     let op = "data-dir.empty.check";
     let dir = Path::new(data_path);
@@ -1052,7 +1391,8 @@ pub fn check_data_dir_empty(data_path: &str, extension: &str) -> Result<(), Conf
 }
 
 /// `check_addr` validates an address. Addresses are formed like "Host:Port".
-/// More details about **Host** and **Port** can be found in WHATWG URL Standard.
+/// More details about **Host** and **Port** can be found in WHATWG URL
+/// Standard.
 ///
 /// Return whether the address is unspecified, i.e. `0.0.0.0` or `::0`
 pub fn check_addr(addr: &str) -> Result<bool, ConfigError> {
@@ -1108,13 +1448,15 @@ impl<T> VersionTrack<T> {
         }
     }
 
-    /// Update the value
-    pub fn update<F>(&self, f: F)
+    pub fn update<F, O, E>(&self, f: F) -> Result<O, E>
     where
-        F: FnOnce(&mut T),
+        F: FnOnce(&mut T) -> Result<O, E>,
     {
-        f(&mut self.value.write().unwrap());
-        self.version.fetch_add(1, Ordering::Release);
+        let res = f(&mut self.value.write().unwrap());
+        if res.is_ok() {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        res
     }
 
     pub fn value(&self) -> RwLockReadGuard<'_, T> {
@@ -1236,9 +1578,9 @@ impl TomlLine {
     }
 }
 
-/// TomlWriter use to update the config file and only cover the most commom toml
-/// format that used by tikv config file, toml format like: quoted keys, multi-line
-/// value, inline table, etc, are not supported, see <https://github.com/toml-lang/toml>
+/// TomlWriter use to update the config file and only cover the most common toml
+/// format that used by tikv config file, toml format like: quoted keys,
+/// multi-line value, inline table, etc, are not supported, see <https://github.com/toml-lang/toml>
 /// for more detail.
 pub struct TomlWriter {
     dst: Vec<u8>,
@@ -1291,7 +1633,7 @@ impl TomlWriter {
     fn write_current_table(&mut self, change: &mut HashMap<String, String>) {
         let keys: Vec<_> = change
             .keys()
-            .filter_map(|k| k.split('.').last())
+            .filter_map(|k| k.split('.').next_back())
             .map(str::to_owned)
             .collect();
         for k in keys {
@@ -1324,7 +1666,6 @@ macro_rules! numeric_enum_serializing_mod {
             use serde::{Serializer, Deserializer};
             use serde::de::{self, Unexpected, Visitor};
             use super::$enum;
-            use case_macros::*;
 
             pub fn serialize<S>(mode: &$enum, serializer: S) -> Result<S::Ok, S::Error>
                 where S: Serializer
@@ -1339,7 +1680,7 @@ macro_rules! numeric_enum_serializing_mod {
             {
                 struct EnumVisitor;
 
-                impl<'de> Visitor<'de> for EnumVisitor {
+                impl Visitor<'_> for EnumVisitor {
                     type Value = $enum;
 
                     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1358,10 +1699,13 @@ macro_rules! numeric_enum_serializing_mod {
                     fn visit_str<E>(self, value: &str) -> Result<$enum, E>
                         where E: de::Error
                     {
-                        match value {
-                            $(kebab_case!($variant) => Ok($enum::$variant), )*
-                            _ => Err(E::invalid_value(Unexpected::Str(value), &self))
-                        }
+                        use $crate::config::KebabCase;
+                        $(
+                            if value == stringify!($variant).to_kebab_case() {
+                                return Ok($enum::$variant)
+                            }
+                        )*
+                        Err(E::invalid_value(Unexpected::Str(value), &self))
                     }
                 }
 
@@ -1373,10 +1717,11 @@ macro_rules! numeric_enum_serializing_mod {
                 use toml;
                 use super::$enum;
                 use serde::{Deserialize, Serialize};
+                use $crate::config::KebabCase;
 
                 #[test]
                 fn test_serde() {
-                    #[derive(Serialize, Deserialize, PartialEq)]
+                    #[derive(Serialize, Deserialize, PartialEq, Debug)]
                     struct EnumHolder {
                         #[serde(with = "super")]
                         e: $enum,
@@ -1393,6 +1738,15 @@ macro_rules! numeric_enum_serializing_mod {
                         let h: EnumHolder = toml::from_str(&exp).unwrap();
                         assert!(h == holder);
                     }
+                    $({
+                        let s = stringify!($variant);
+                        let res = format!("e = \"{}\"\n", s.to_kebab_case());
+                        let h: EnumHolder = toml::from_str(&res).unwrap();
+                        assert!(h.e == $enum::$variant);
+                    })*
+                    let s = format!("{}-bad-variant---", stringify!($enum));
+                    let res = format!("e = \"{}\"\n", s.to_kebab_case());
+                    toml::from_str::<EnumHolder>(&res).unwrap_err();
                 }
             }
         }
@@ -1400,14 +1754,16 @@ macro_rules! numeric_enum_serializing_mod {
 }
 
 /// Helper for migrating Raft data safely. Such migration is defined as
-/// multiple states that can be uniquely distinguished. And the transtions
+/// multiple states that can be uniquely distinguished. And the transitions
 /// between these states are atomic.
 ///
 /// States:
 ///   1. Init - Only source directory contains Raft data.
-///   2. Migrating - A marker file contains the path of source directory. The source
-///      directory contains a complete copy of Raft data. Target directory may exist.
-///   3. Completed - Only target directory contains Raft data. Marker file may exist.
+///   2. Migrating - A marker file contains the path of source directory. The
+///      source directory contains a complete copy of Raft data. Target
+///      directory may exist.
+///   3. Completed - Only target directory contains Raft data. Marker file may
+///      exist.
 pub struct RaftDataStateMachine {
     root: PathBuf,
     in_progress_marker: PathBuf,
@@ -1452,8 +1808,9 @@ impl RaftDataStateMachine {
         Ok(())
     }
 
-    /// Returns whether a migration is needed. When it's needed, enters the `Migrating`
-    /// state. Otherwise prepares the target directory for opening.
+    /// Returns whether a migration is needed. When it's needed, enters the
+    /// `Migrating` state. Otherwise prepares the target directory for
+    /// opening.
     pub fn before_open_target(&mut self) -> bool {
         // Clean up trash directory if there is any.
         for p in [&self.source, &self.target] {
@@ -1476,8 +1833,8 @@ impl RaftDataStateMachine {
                         Self::must_remove(&self.source);
                         return false;
                     }
-                    // It's actually in Completed state, just in the reverse direction.
-                    // Equivalent to Init state.
+                    // It's actually in Completed state, just in the reverse
+                    // direction. Equivalent to Init state.
                 } else {
                     assert!(real_source == self.source);
                     Self::must_remove(&self.target);
@@ -1497,12 +1854,12 @@ impl RaftDataStateMachine {
     pub fn after_dump_data(&mut self) {
         assert!(Self::data_exists(&self.source));
         assert!(Self::data_exists(&self.target));
-        Self::must_remove(&self.source); // Enters the `Completed` state.
+        Self::must_remove_except(&self.source, &self.target); // Enters the `Completed` state.
         Self::must_remove(&self.in_progress_marker);
     }
 
-    // `after_dump_data` involves two atomic operations, insert a check point between
-    // them to test crash safety.
+    // `after_dump_data` involves two atomic operations, insert a check point
+    // between them to test crash safety.
     #[cfg(test)]
     fn after_dump_data_with_check<F: Fn()>(&mut self, check: &F) {
         assert!(Self::data_exists(&self.source));
@@ -1523,8 +1880,8 @@ impl RaftDataStateMachine {
         Self::sync_dir(&self.root);
     }
 
-    // Assumes there is a marker file. Returns None when the content of marker file is
-    // incomplete.
+    // Assumes there is a marker file. Returns None when the content of marker file
+    // is incomplete.
     fn read_marker(&self) -> Option<PathBuf> {
         let marker = fs::read_to_string(&self.in_progress_marker).unwrap();
         if marker.ends_with("//") {
@@ -1543,8 +1900,33 @@ impl RaftDataStateMachine {
                 fs::remove_dir_all(&trash).unwrap();
             } else {
                 info!("Removing file"; "path" => %path.display());
-                fs::remove_file(&path).unwrap();
+                fs::remove_file(path).unwrap();
                 Self::sync_dir(path.parent().unwrap());
+            }
+        }
+    }
+
+    // Remove all files and directories under `remove_path` except `retain_path`.
+    fn must_remove_except(remove_path: &Path, retain_path: &Path) {
+        if !remove_path.exists() {
+            info!("Path not exists"; "path" => %remove_path.display());
+            return;
+        }
+        if !remove_path.is_dir() {
+            info!("Path is not a directory, so remove directly"; "path" => %remove_path.display());
+            Self::must_remove(remove_path);
+            return;
+        }
+        if !retain_path.starts_with(remove_path) {
+            info!("Removing directory as retain path is not under remove path"; "retain path" => %retain_path.display(), "remove path" => %remove_path.display());
+            Self::must_remove(remove_path);
+            return;
+        }
+
+        for entry in fs::read_dir(remove_path).unwrap() {
+            let sub_path = entry.unwrap().path();
+            if sub_path != retain_path {
+                Self::must_remove(&sub_path);
             }
         }
     }
@@ -1556,15 +1938,39 @@ impl RaftDataStateMachine {
         Self::sync_dir(&dir);
     }
 
-    fn data_exists(path: &Path) -> bool {
-        if !path.exists() || !path.is_dir() {
+    #[inline]
+    fn dir_exists(path: &Path) -> bool {
+        path.exists() && path.is_dir()
+    }
+
+    pub fn raftengine_exists(path: &Path) -> bool {
+        if !Self::dir_exists(path) {
             return false;
         }
-        fs::read_dir(&path).unwrap().next().is_some()
+        fs::read_dir(path).unwrap().any(|entry| {
+            if let Ok(e) = entry {
+                let p = e.path();
+                p.is_file() && p.extension().is_some_and(|ext| ext == "raftlog")
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn raftdb_exists(path: &Path) -> bool {
+        if !Self::dir_exists(path) {
+            return false;
+        }
+        let current_file_path = path.join("CURRENT");
+        current_file_path.exists() && current_file_path.is_file()
+    }
+
+    pub fn data_exists(path: &Path) -> bool {
+        Self::raftengine_exists(path) || Self::raftdb_exists(path)
     }
 
     fn sync_dir(dir: &Path) {
-        fs::File::open(&dir).and_then(|d| d.sync_all()).unwrap();
+        fs::File::open(dir).and_then(|d| d.sync_all()).unwrap();
     }
 }
 
@@ -1575,6 +1981,39 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_config_value_duration_round_trip_preserves_sub_millisecond() {
+        let duration = ReadableDuration::micros(200);
+
+        let round_trip = ReadableDuration::from(ConfigValue::from(duration));
+
+        assert_eq!(round_trip, duration);
+    }
+
+    #[test]
+    fn test_config_value_duration_display_preserves_precision() {
+        let cases = [
+            (ReadableDuration::ZERO, "0ms"),
+            (ReadableDuration::millis(1), "1ms"),
+            (ReadableDuration::secs(1), "1000ms"),
+            (ReadableDuration::micros(200), "200us"),
+            (ReadableDuration::micros(1200), "1200us"),
+            (ReadableDuration(Duration::from_nanos(1)), "1ns"),
+            (
+                ReadableDuration(Duration::from_millis(u64::MAX)),
+                "18446744073709551615ms",
+            ),
+            (
+                ReadableDuration(Duration::MAX),
+                "18446744073709551615999999999ns",
+            ),
+        ];
+
+        for (duration, expected) in cases {
+            assert_eq!(ConfigValue::from(duration).to_string(), expected);
+        }
+    }
 
     #[test]
     fn test_readable_size() {
@@ -1679,6 +2118,79 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_readable_size_percentage() {
+        let total_mem = SysQuota::memory_limit_in_bytes();
+
+        // String percentage format on ReadableSizeOrPercent
+        let cases = vec![
+            ("45%", (total_mem as f64 * 0.45) as u64),
+            ("100%", total_mem),
+            ("0%", 0),
+            ("45.5%", (total_mem as f64 * 0.455) as u64),
+            ("4.5e1%", (total_mem as f64 * 0.45) as u64),
+        ];
+        for (src, exp) in cases {
+            let res: ReadableSizeOrPercent = src.parse().unwrap();
+            assert_eq!(res.0, exp, "parsing {:?}", src);
+        }
+
+        // Whitespace handling
+        let res: ReadableSizeOrPercent = " 45% ".parse().unwrap();
+        assert_eq!(res.0, (total_mem as f64 * 0.45) as u64);
+        let res: ReadableSizeOrPercent = "45 %".parse().unwrap();
+        assert_eq!(res.0, (total_mem as f64 * 0.45) as u64);
+
+        // Error cases
+        "101%".parse::<ReadableSizeOrPercent>().unwrap_err();
+        "-1%".parse::<ReadableSizeOrPercent>().unwrap_err();
+        "abc%".parse::<ReadableSizeOrPercent>().unwrap_err();
+        "%".parse::<ReadableSizeOrPercent>().unwrap_err();
+
+        // Absolute sizes still work
+        let res: ReadableSizeOrPercent = "5GiB".parse().unwrap();
+        assert_eq!(res.0, 5 * GIB);
+
+        // ReadableSize now rejects percentages
+        "45%".parse::<ReadableSize>().unwrap_err();
+        "100%".parse::<ReadableSize>().unwrap_err();
+    }
+
+    #[test]
+    fn test_toml_readable_size_percentage() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct SizeOrPercentHolder {
+            s: ReadableSizeOrPercent,
+        }
+
+        let total_mem = SysQuota::memory_limit_in_bytes();
+
+        // TOML string format with percentage
+        let res: SizeOrPercentHolder = toml::from_str("s = \"45%\"").unwrap();
+        assert_eq!(res.s.0, (total_mem as f64 * 0.45) as u64);
+
+        // Float values should be rejected
+        toml::from_str::<SizeOrPercentHolder>("s = 0.45").unwrap_err();
+        toml::from_str::<SizeOrPercentHolder>("s = 0.0").unwrap_err();
+        toml::from_str::<SizeOrPercentHolder>("s = 1.0").unwrap_err();
+        toml::from_str::<SizeOrPercentHolder>("s = 1.5").unwrap_err();
+
+        // Serialization outputs absolute value (no percentage)
+        let holder = SizeOrPercentHolder {
+            s: ReadableSizeOrPercent((total_mem as f64 * 0.45) as u64),
+        };
+        let serialized = toml::to_string(&holder).unwrap();
+        assert!(!serialized.contains('%'));
+
+        // ReadableSize now rejects float ratio
+        #[derive(Debug, Serialize, Deserialize)]
+        struct SizeHolder {
+            s: ReadableSize,
+        }
+        toml::from_str::<SizeHolder>("s = 0.45").unwrap_err();
+        toml::from_str::<SizeHolder>("s = \"45%\"").unwrap_err();
+    }
+
+    #[test]
     fn test_duration_construction() {
         let mut dur = ReadableDuration::micros(2_010_010);
         assert_eq!(dur.0, Duration::new(2, 10_010_000));
@@ -1752,6 +2264,165 @@ mod tests {
     }
 
     #[test]
+    fn test_readable_offset_time() {
+        let decode_cases = vec![
+            (
+                "23:00 +0000",
+                ReadableOffsetTime(
+                    NaiveTime::from_hms_opt(23, 00, 00).unwrap(),
+                    FixedOffset::east_opt(0).unwrap(),
+                ),
+            ),
+            (
+                "03:00",
+                ReadableOffsetTime(NaiveTime::from_hms_opt(3, 00, 00).unwrap(), local_offset()),
+            ),
+            (
+                "13:23 +09:30",
+                ReadableOffsetTime(
+                    NaiveTime::from_hms_opt(13, 23, 00).unwrap(),
+                    FixedOffset::east_opt(3600 * 9 + 1800).unwrap(),
+                ),
+            ),
+            (
+                "09:30 -08:00",
+                ReadableOffsetTime(
+                    NaiveTime::from_hms_opt(9, 30, 00).unwrap(),
+                    FixedOffset::west_opt(3600 * 8).unwrap(),
+                ),
+            ),
+        ];
+        for (encoded, expected) in decode_cases {
+            let actual = encoded.parse::<ReadableOffsetTime>().unwrap_or_else(|e| {
+                panic!(
+                    "error parsing encoded={} expected={} error={}",
+                    encoded, expected, e
+                )
+            });
+            assert_eq!(actual, expected);
+            let actual = format!("{}", expected)
+                .parse::<ReadableOffsetTime>()
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        let (encoded, actual) = (
+            "23:00 +00:00",
+            ReadableOffsetTime(
+                NaiveTime::from_hms_opt(23, 00, 00).unwrap(),
+                FixedOffset::east_opt(0).unwrap(),
+            ),
+        );
+        let actual = format!("{}", actual);
+        let expected = encoded.to_owned();
+        assert_eq!(actual, expected);
+
+        let time = ReadableOffsetTime(
+            NaiveTime::from_hms_opt(9, 30, 00).unwrap(),
+            FixedOffset::west_opt(0).unwrap(),
+        );
+        assert_eq!(format!("{}", time), "09:30 +00:00");
+        let dt = DateTime::parse_from_rfc3339("2023-10-27T09:39:57-00:00").unwrap();
+        assert!(time.hour_matches(&dt));
+        assert!(!time.hour_minutes_matches(&dt));
+        let dt = DateTime::parse_from_rfc3339("2023-10-27T09:30:57-00:00").unwrap();
+        assert!(time.hour_minutes_matches(&dt));
+    }
+
+    #[test]
+    fn test_readable_schedule() {
+        // Tests HHMM offsets for timezones.
+        let schedule = ReadableSchedule(
+            vec!["09:30 +0000", "11:15 +0530", "23:00 +0000"]
+                .into_iter()
+                .flat_map(ReadableOffsetTime::from_str)
+                .collect::<Vec<_>>(),
+        );
+
+        let time_a = DateTime::parse_from_rfc3339("2023-10-27T09:30:57-00:00").unwrap();
+        let time_b = DateTime::parse_from_rfc3339("2023-10-28T09:00:57-00:00").unwrap();
+        let time_c = DateTime::parse_from_rfc3339("2023-10-27T23:15:00-00:00").unwrap();
+        let time_d = DateTime::parse_from_rfc3339("2023-10-27T23:00:00-00:00").unwrap();
+        let time_e = DateTime::parse_from_rfc3339("2023-10-27T20:00:00-00:00").unwrap();
+        let time_f = DateTime::parse_from_rfc3339("2024-05-29T05:45:00-00:00").unwrap();
+
+        // positives for schedule by hour
+        assert!(schedule.is_scheduled_this_hour(&time_a));
+        assert!(schedule.is_scheduled_this_hour(&time_b));
+        assert!(schedule.is_scheduled_this_hour(&time_c));
+        assert!(schedule.is_scheduled_this_hour(&time_d));
+        assert!(schedule.is_scheduled_this_hour(&time_f));
+
+        // negatives for schedule by hour
+        assert!(!schedule.is_scheduled_this_hour(&time_e));
+
+        // positives for schedule by hour and minute
+        assert!(schedule.is_scheduled_this_hour_minute(&time_a));
+        assert!(schedule.is_scheduled_this_hour_minute(&time_d));
+        assert!(schedule.is_scheduled_this_hour_minute(&time_f));
+
+        // negatives for schedule by hour and minute
+        assert!(!schedule.is_scheduled_this_hour_minute(&time_b));
+        assert!(!schedule.is_scheduled_this_hour_minute(&time_c));
+        assert!(!schedule.is_scheduled_this_hour_minute(&time_e));
+    }
+
+    #[test]
+    fn test_readable_schedule_col_separated_offsets() {
+        // Test that HH:MM offsets are supported.
+        let schedule = ReadableSchedule(
+            vec!["09:30 +00:00", "11:15 +05:30", "23:00 +00:00"]
+                .into_iter()
+                .flat_map(ReadableOffsetTime::from_str)
+                .collect::<Vec<_>>(),
+        );
+
+        let time_a = DateTime::parse_from_rfc3339("2023-10-27T09:30:57-00:00").unwrap();
+        let time_b = DateTime::parse_from_rfc3339("2023-10-27T23:00:00-00:00").unwrap();
+        let time_c = DateTime::parse_from_rfc3339("2024-05-29T05:45:00-00:00").unwrap();
+        let time_d = DateTime::parse_from_rfc3339("2023-10-27T20:00:00-00:00").unwrap();
+
+        assert!(schedule.is_scheduled_this_hour(&time_a));
+        assert!(schedule.is_scheduled_this_hour(&time_b));
+        assert!(schedule.is_scheduled_this_hour(&time_c));
+        assert!(schedule.is_scheduled_this_hour_minute(&time_c));
+        assert!(!schedule.is_scheduled_this_hour_minute(&time_d));
+    }
+
+    #[test]
+    fn test_readable_schedule_parse() {
+        let check_parse = |vec_strs: Vec<String>, strs| {
+            let schedule = ReadableSchedule(
+                vec_strs
+                    .iter()
+                    .flat_map(|s| ReadableOffsetTime::from_str(s.as_str()))
+                    .collect::<Vec<_>>(),
+            );
+
+            let schedule2 = ReadableSchedule::from_str(strs).unwrap();
+            assert_eq!(schedule, schedule2);
+
+            let ConfigValue::Schedule(config_value) = ConfigValue::from(schedule) else {
+                unreachable!()
+            };
+            assert_eq!(config_value, vec_strs);
+            assert_eq!(
+                ReadableSchedule::from(ConfigValue::Schedule(config_value)),
+                schedule2
+            );
+        };
+
+        check_parse(
+            vec!["09:30 +00:00".to_owned(), "23:00 +00:00".to_owned()],
+            "[\"09:30 +00:00\", \"23:00 +00:00\"]",
+        );
+
+        check_parse(
+            vec!["11:30 +02:00".to_owned(), "13:00 +02:00".to_owned()],
+            "[\"11:30 +02:00\", \"13:00 +02:00\"]",
+        );
+    }
+
+    #[test]
     fn test_canonicalize_path() {
         let tmp = Builder::new()
             .prefix("test-canonicalize")
@@ -1778,8 +2449,8 @@ mod tests {
         ensure_dir_exist(&format!("{}", tmp_dir.to_path_buf().join("dir").display())).unwrap();
         let nodes: &[&str] = if cfg!(target_os = "linux") {
             std::os::unix::fs::symlink(
-                &tmp_dir.to_path_buf().join("dir"),
-                &tmp_dir.to_path_buf().join("symlink"),
+                tmp_dir.to_path_buf().join("dir"),
+                tmp_dir.to_path_buf().join("symlink"),
             )
             .unwrap();
             &["non_existing", "dir", "symlink"]
@@ -1814,14 +2485,14 @@ mod tests {
         {
             File::create(&path2).unwrap();
         }
-        assert!(canonicalize_path(&path2).is_err());
+        canonicalize_path(&path2).unwrap_err();
         assert!(Path::new(&path2).exists());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn test_check_kernel() {
-        use super::check_kernel::{check_kernel_params, Checker};
+        use super::check_kernel::{Checker, check_kernel_params};
 
         // The range of vm.swappiness is from 0 to 100.
         let table: Vec<(&str, i64, Box<Checker>, bool)> = vec![
@@ -1924,25 +2595,20 @@ mod tests {
     #[test]
     fn test_check_data_dir_empty() {
         // test invalid data_path
-        let ret = check_data_dir_empty("/sys/invalid", "txt");
-        assert!(ret.is_ok());
+        check_data_dir_empty("/sys/invalid", "txt").unwrap();
         // test empty data_path
         let tmp_path = Builder::new()
             .prefix("test-get-file-count")
             .tempdir()
             .unwrap()
             .into_path();
-        let ret = check_data_dir_empty(tmp_path.to_str().unwrap(), "txt");
-        assert!(ret.is_ok());
+        check_data_dir_empty(tmp_path.to_str().unwrap(), "txt").unwrap();
         // test non-empty data_path
         let tmp_file = format!("{}", tmp_path.join("test-get-file-count.txt").display());
         create_file(&tmp_file, b"");
-        let ret = check_data_dir_empty(tmp_path.to_str().unwrap(), "");
-        assert!(ret.is_err());
-        let ret = check_data_dir_empty(tmp_path.to_str().unwrap(), "txt");
-        assert!(ret.is_err());
-        let ret = check_data_dir_empty(tmp_path.to_str().unwrap(), "xt");
-        assert!(ret.is_ok());
+        check_data_dir_empty(tmp_path.to_str().unwrap(), "").unwrap_err();
+        check_data_dir_empty(tmp_path.to_str().unwrap(), "txt").unwrap_err();
+        check_data_dir_empty(tmp_path.to_str().unwrap(), "xt").unwrap();
     }
 
     #[test]
@@ -1966,9 +2632,10 @@ mod tests {
 
         assert!(trackers.iter_mut().all(|tr| tr.any_new().is_none()));
 
-        vc.update(|v| {
+        let _ = vc.update(|v| -> Result<(), ()> {
             v.v1 = 1000;
             v.v2 = true;
+            Ok(())
         });
         for tr in trackers.iter_mut() {
             let incoming = tr.any_new();
@@ -2085,6 +2752,98 @@ yyy = 100
     }
 
     #[test]
+    fn test_raft_engine_switch() {
+        // default setting, raft-db and raft-engine are not in the same place, need
+        // dump raft data from raft-db
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let root = dir.path().join("root");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let raftdb_data = source.join("CURRENT");
+        fs::File::create(raftdb_data).unwrap();
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let mut state = RaftDataStateMachine::new(
+            root.to_str().unwrap(),
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        );
+        state.validate(true).unwrap();
+        let should_dump = state.before_open_target();
+        assert!(should_dump);
+        fs::remove_dir_all(&root).unwrap();
+
+        // raft-db is eventually moved, can't dump from raft-db
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let root = dir.path().join("root");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        state = RaftDataStateMachine::new(
+            root.to_str().unwrap(),
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        );
+        state.validate(true).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+
+        // when setting raft-db dir, raft-engine dir is not set, raft-engine dir
+        // inherit from raft-db dir, need to dump raft data from raft-db
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let root = dir.path().join("root");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let raftdb_data = source.join("CURRENT");
+        fs::File::create(raftdb_data).unwrap();
+        let target = source.join("target");
+        fs::create_dir_all(&target).unwrap();
+        state = RaftDataStateMachine::new(
+            root.to_str().unwrap(),
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        );
+        state.validate(true).unwrap();
+        let should_dump = state.before_open_target();
+        assert!(should_dump);
+        fs::remove_dir_all(&root).unwrap();
+
+        // inherit scenario raft-db is eventually moved, can't dump from raft-db
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let root = dir.path().join("root");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let target = source.join("target");
+        fs::create_dir_all(&target).unwrap();
+        state = RaftDataStateMachine::new(
+            root.to_str().unwrap(),
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        );
+        state.validate(true).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+
+        // raft-db dump from raft-engine
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let root = dir.path().join("root");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let raftdb_data = source.join("CURRENT");
+        fs::File::create(raftdb_data).unwrap();
+        let target = source.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let mut state = RaftDataStateMachine::new(
+            root.to_str().unwrap(),
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        );
+        state.validate(true).unwrap();
+        let should_dump = state.before_open_target();
+        assert!(should_dump);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn test_raft_data_migration() {
         fn run_migration<F: Fn()>(root: &Path, source: &Path, target: &Path, check: F) {
             let mut state = RaftDataStateMachine::new(
@@ -2106,13 +2865,16 @@ yyy = 100
                     fs::write(&marker, backup_marker).unwrap();
                 }
 
-                let source_file = source.join("file");
-                let target_file = target.join("file");
+                let mut source_file = source.join("CURRENT");
+                let target_file = target.join("0000000000000001.raftlog");
                 if !target.exists() {
-                    fs::create_dir_all(&target).unwrap();
+                    fs::create_dir_all(target).unwrap();
                     check();
                 }
-                fs::copy(&source_file, &target_file).unwrap();
+                if !source_file.exists() {
+                    source_file = source.join("0000000000000001.raftlog");
+                }
+                fs::copy(source_file, target_file).unwrap();
                 check();
                 state.after_dump_data_with_check(&check);
             }
@@ -2123,14 +2885,14 @@ yyy = 100
             if dst.exists() {
                 fs::remove_dir_all(dst)?;
             }
-            fs::create_dir_all(&dst)?;
+            fs::create_dir_all(dst)?;
             for entry in fs::read_dir(src)? {
                 let entry = entry?;
                 let ty = entry.file_type()?;
                 if ty.is_dir() {
                     copy_dir(&entry.path(), &dst.join(entry.file_name()))?;
                 } else {
-                    fs::copy(entry.path(), &dst.join(entry.file_name()))?;
+                    fs::copy(entry.path(), dst.join(entry.file_name()))?;
                 }
             }
             Ok(())
@@ -2143,8 +2905,8 @@ yyy = 100
         let target = root.join("target");
         fs::create_dir_all(&target).unwrap();
         // Write some data into source.
-        let source_file = source.join("file");
-        File::create(&source_file).unwrap();
+        let source_file = source.join("CURRENT");
+        File::create(source_file).unwrap();
 
         let backup = dir.path().join("backup");
 
@@ -2158,5 +2920,164 @@ yyy = 100
             run_migration(&root, &target, &source, || {});
             copy_dir(&backup, &root).unwrap();
         });
+    }
+
+    #[test]
+    fn test_must_remove_except() {
+        fn create_raftdb(path: &Path) {
+            fs::create_dir(path).unwrap();
+            // CURRENT file as the marker of raftdb.
+            let raftdb_data = path.join("CURRENT");
+            fs::File::create(raftdb_data).unwrap();
+        }
+
+        fn create_raftengine(path: &Path) {
+            fs::create_dir(path).unwrap();
+            let raftengine_data = path.join("raftengine_data");
+            fs::File::create(raftengine_data).unwrap();
+        }
+
+        fn create_test_root(path: &Path) {
+            fs::create_dir(path).unwrap();
+        }
+
+        fn raftengine_must_exist(path: &Path) {
+            assert!(path.exists());
+            let raftengine_data = path.join("raftengine_data");
+            assert!(raftengine_data.exists());
+        }
+
+        fn raftdb_must_not_exist(path: &Path) {
+            assert!(!path.exists());
+            let raftdb_data = path.join("raftdb_data");
+            assert!(!raftdb_data.exists());
+        }
+        let test_dir = tempfile::Builder::new()
+            .tempdir()
+            .unwrap()
+            .into_path()
+            .join("test_must_remove_except");
+
+        // before:
+        // test_must_remove_except
+        // ├── raftdb
+        // │   └── raftdb_data
+        // └── raftengine
+        //     └── raftengine_data
+        //
+        // after:
+        // test_must_remove_except
+        // └── raftengine
+        //     └── raftengine_data
+        create_test_root(&test_dir);
+        let raftdb_dir = test_dir.join("raftdb");
+        let raftengine_dir = test_dir.join("raftengine");
+        create_raftdb(&raftdb_dir);
+        create_raftengine(&raftengine_dir);
+        RaftDataStateMachine::must_remove_except(&raftdb_dir, &raftengine_dir);
+        raftengine_must_exist(&raftengine_dir);
+        raftdb_must_not_exist(&raftdb_dir);
+        fs::remove_dir_all(&test_dir).unwrap();
+
+        // before:
+        // test_must_remove_except/
+        // └── raftdb
+        //     ├── raftdb_data
+        //     └── raftengine
+        //         └── raftengine_data
+        //
+        // after:
+        // test_must_remove_except/
+        // └── raftdb
+        //     └── raftengine
+        //         └── raftengine_data
+        create_test_root(&test_dir);
+        let raftdb_dir = test_dir.join("raftdb");
+        let raftengine_dir = raftdb_dir.join("raftengine");
+        create_raftdb(&raftdb_dir);
+        create_raftengine(&raftengine_dir);
+        RaftDataStateMachine::must_remove_except(&raftdb_dir, &raftengine_dir);
+        raftengine_must_exist(&raftengine_dir);
+        assert!(!test_dir.join("raftdb/raftdb_data").exists());
+        fs::remove_dir_all(&test_dir).unwrap();
+
+        // before:
+        // test_must_remove_except/
+        // └── raftengine
+        //     ├── raftdb
+        //     │   └── raftdb_data
+        //     └── raftengine_data
+        //
+        // after:
+        // test_must_remove_except/
+        // └── raftengine
+        //     └── raftengine_data
+        create_test_root(&test_dir);
+        let raftengine_dir = test_dir.join("raftengine");
+        let raftdb_dir = raftengine_dir.join("raftdb");
+        create_raftengine(&raftengine_dir);
+        create_raftdb(&raftdb_dir);
+        RaftDataStateMachine::must_remove_except(&raftdb_dir, &raftengine_dir);
+        raftengine_must_exist(&raftengine_dir);
+        raftdb_must_not_exist(&raftdb_dir);
+        fs::remove_dir_all(&test_dir).unwrap();
+
+        // before:
+        // test_must_remove_except/
+        // ├── raftdb_data
+        // └── raftengine
+        //     └── raftengine_data
+        //
+        // after:
+        // test_must_remove_except/
+        // └── raftengine
+        //     └── raftengine_data
+        create_test_root(&test_dir);
+        let raftdb_data = test_dir.join("raftdb_data");
+        fs::File::create(raftdb_data).unwrap();
+        let raftengine_dir = test_dir.join("raftengine");
+        create_raftengine(&raftengine_dir);
+        RaftDataStateMachine::must_remove_except(&test_dir, &raftengine_dir);
+        raftengine_must_exist(&raftengine_dir);
+        assert!(!test_dir.join("raftdb_data").exists());
+        fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    #[test]
+    fn test_raft_data_exist() {
+        fn clear_dir(path: &PathBuf) {
+            if path.exists() {
+                fs::remove_dir_all(path).unwrap();
+            }
+            fs::create_dir(path).unwrap();
+        }
+        let test_dir = tempfile::Builder::new().tempdir().unwrap().into_path();
+
+        clear_dir(&test_dir);
+        fs::File::create(test_dir.join("0000000000000001.raftlog")).unwrap();
+        assert!(RaftDataStateMachine::raftengine_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        fs::File::create(test_dir.join("0000000000000001.raftlog")).unwrap();
+        fs::File::create(test_dir.join("trash")).unwrap();
+        assert!(RaftDataStateMachine::raftengine_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        fs::File::create(test_dir.join("raftlog")).unwrap();
+        assert!(!RaftDataStateMachine::raftengine_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        assert!(!RaftDataStateMachine::raftengine_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        fs::File::create(test_dir.join("CURRENT")).unwrap();
+        assert!(RaftDataStateMachine::raftdb_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        fs::File::create(test_dir.join("NOT_CURRENT")).unwrap();
+        assert!(!RaftDataStateMachine::raftdb_exists(&test_dir));
+
+        clear_dir(&test_dir);
+        assert!(!RaftDataStateMachine::raftdb_exists(&test_dir));
     }
 }

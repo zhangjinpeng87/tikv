@@ -3,8 +3,8 @@
 use std::{
     fmt::{self, Display, Formatter},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -13,6 +13,7 @@ use futures::SinkExt;
 use grpcio::{CallOption, ChannelBuilder, Environment, WriteFlags};
 use kvproto::resource_usage_agent::{ResourceUsageAgentClient, ResourceUsageRecord};
 use tikv_util::{
+    thread_name_prefix::RESOURCE_METERING_SINGLE_TARGET_THREAD,
     warn,
     worker::{Builder as WorkerBuilder, LazyWorker, Runnable, Scheduler},
 };
@@ -41,8 +42,8 @@ impl Runnable for SingleTargetDataSink {
     }
 }
 
-/// `SingleTargetDataSink` is the default implementation of [DataSink], which uses gRPC
-/// to report data to the remote end.
+/// `SingleTargetDataSink` is the default implementation of [DataSink], which
+/// uses gRPC to report data to the remote end.
 pub struct SingleTargetDataSink {
     scheduler: Scheduler<Task>,
     data_sink_reg: DataSinkRegHandle,
@@ -246,8 +247,8 @@ impl Drop for Guard {
     }
 }
 
-/// Constructs a default [SingleTargetDataSink], start it and return the corresponding [AddressChangeNotifier]
-/// and [LazyWorker].
+/// Constructs a default [SingleTargetDataSink], start it and return the
+/// corresponding [AddressChangeNotifier] and [LazyWorker].
 ///
 /// This function is intended to simplify external use.
 pub fn init_single_target(
@@ -255,10 +256,10 @@ pub fn init_single_target(
     env: Arc<Environment>,
     data_sink_reg: DataSinkRegHandle,
 ) -> (AddressChangeNotifier, Box<LazyWorker<Task>>) {
-    let mut single_target_worker = WorkerBuilder::new("resource-metering-single-target-data-sink")
+    let mut single_target_worker = WorkerBuilder::new(RESOURCE_METERING_SINGLE_TARGET_THREAD)
         .pending_capacity(10)
         .create()
-        .lazy_build("resource-metering-single-target-data-sink");
+        .lazy_build(RESOURCE_METERING_SINGLE_TARGET_THREAD);
     let single_target_scheduler = single_target_worker.scheduler();
     let single_target =
         SingleTargetDataSink::new(address, env, data_sink_reg, single_target_scheduler.clone());

@@ -5,40 +5,58 @@ mod keys;
 mod size;
 mod table;
 
-use kvproto::{metapb::Region, pdpb::CheckPolicy};
+use kvproto::{
+    metapb::Region,
+    pdpb::{CheckPolicy, SplitReason},
+};
 use tikv_util::box_try;
 
 pub use self::{
-    half::{get_region_approximate_middle, HalfCheckObserver},
-    keys::{get_region_approximate_keys, KeysCheckObserver},
-    size::{get_region_approximate_size, SizeCheckObserver},
+    half::{
+        HalfCheckObserver, get_region_approximate_middle, get_region_approximate_middle_in_range,
+    },
+    keys::{KeysCheckObserver, get_region_approximate_keys},
+    size::{SizeCheckObserver, get_region_approximate_size},
     table::TableCheckObserver,
 };
-use super::{config::Config, error::Result, Bucket, KeyEntry, ObserverContext, SplitChecker};
+use super::{Bucket, KeyEntry, ObserverContext, SplitChecker, config::Config, error::Result};
 
 pub struct Host<'a, E> {
     checkers: Vec<Box<dyn SplitChecker<E>>>,
-    auto_split: bool,
+    split_reason: SplitReason,
     cfg: &'a Config,
+    // Collected by the size and keys observers; None means unavailable.
+    approximate_size: Option<u64>,
+    approximate_keys: Option<u64>,
 }
 
 impl<'a, E> Host<'a, E> {
-    pub fn new(auto_split: bool, cfg: &'a Config) -> Host<'a, E> {
+    pub fn new(split_reason: SplitReason, cfg: &'a Config) -> Host<'a, E> {
         Host {
-            auto_split,
+            split_reason,
             checkers: vec![],
             cfg,
+            approximate_size: None,
+            approximate_keys: None,
         }
     }
 
     #[inline]
-    pub fn auto_split(&self) -> bool {
-        self.auto_split
+    pub fn split_reason(&self) -> SplitReason {
+        self.split_reason
     }
 
     #[inline]
     pub fn skip(&self) -> bool {
         self.checkers.is_empty()
+    }
+
+    pub(crate) fn is_below_split_thresholds(&self) -> bool {
+        self.approximate_size
+            .is_some_and(|size| size < self.cfg.region_max_size().0)
+            && self
+                .approximate_keys
+                .is_some_and(|keys| keys < self.cfg.region_max_keys())
     }
 
     pub fn policy(&self) -> CheckPolicy {
@@ -92,8 +110,8 @@ impl<'a, E> Host<'a, E> {
         const MIN_BUCKET_COUNT_PER_REGION: u64 = 2;
         if region_size >= self.cfg.region_bucket_size.0 * MIN_BUCKET_COUNT_PER_REGION {
             let mut bucket_checker = size::Checker::new(
-                self.cfg.region_bucket_size.0, /* not used */
-                self.cfg.region_bucket_size.0, /* not used */
+                self.cfg.region_bucket_size.0, // not used
+                self.cfg.region_bucket_size.0, // not used
                 region_size / self.cfg.region_bucket_size.0,
                 CheckPolicy::Approximate,
             );
@@ -120,12 +138,17 @@ impl<'a, E> Host<'a, E> {
 
     #[inline]
     pub fn enable_region_bucket(&self) -> bool {
-        self.cfg.enable_region_bucket
+        self.cfg.enable_region_bucket()
     }
 
     #[inline]
     pub fn region_bucket_size(&self) -> u64 {
         self.cfg.region_bucket_size.0
+    }
+
+    #[cfg(test)]
+    pub fn checkers_count(&self) -> usize {
+        self.checkers.len()
     }
 }
 

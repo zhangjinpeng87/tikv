@@ -1,31 +1,28 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-/*!
-
-`Worker` provides a mechanism to run tasks asynchronously (i.e. in the background) with some
-additional features, for example, ticks.
-
-A worker contains:
-
-- A runner (which should implement the `Runnable` trait): to run tasks one by one or in batch.
-- A scheduler: to send tasks to the runner, returns immediately.
-
-Briefly speaking, this is a mpsc (multiple-producer-single-consumer) model.
-
-*/
+//! `Worker` provides a mechanism to run tasks asynchronously (i.e. in the
+//! background) with some additional features, for example, ticks.
+//!
+//! A worker contains:
+//!
+//! - A runner (which should implement the `Runnable` trait): to run tasks one
+//!   by one or in batch.
+//! - A scheduler: to send tasks to the runner, returns immediately.
+//!
+//! Briefly speaking, this is a mpsc (multiple-producer-single-consumer) model.
 
 mod future;
 mod metrics;
 mod pool;
 
 pub use pool::{
-    dummy_scheduler, Builder, LazyWorker, ReceiverWrapper, Runnable, RunnableWithTimer,
-    ScheduleError, Scheduler, Worker,
+    Builder, LazyWorker, ReceiverWrapper, Runnable, RunnableWithTimer, ScheduleError, Scheduler,
+    Worker, dummy_scheduler,
 };
 
 pub use self::future::{
-    dummy_scheduler as dummy_future_scheduler, Runnable as FutureRunnable,
-    Scheduler as FutureScheduler, Stopped, Worker as FutureWorker,
+    Runnable as FutureRunnable, Scheduler as FutureScheduler, Stopped, Worker as FutureWorker,
+    dummy_scheduler as dummy_future_scheduler,
 };
 
 #[cfg(test)]
@@ -67,6 +64,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     struct TickRunner {
         ch: mpsc::Sender<&'static str>,
     }
@@ -104,7 +102,7 @@ mod tests {
         assert!(worker.is_busy());
         drop(worker);
         // when shutdown, StepRunner should send back a 0.
-        assert_eq!(0, rx.recv().unwrap());
+        assert_eq!(0, rx.recv_timeout(Duration::from_secs(3)).unwrap());
     }
 
     #[test]
@@ -119,7 +117,7 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 90);
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 110);
         worker.stop();
-        assert_eq!(0, rx.recv().unwrap());
+        assert_eq!(0, rx.recv_timeout(Duration::from_secs(3)).unwrap());
     }
 
     #[test]
@@ -137,7 +135,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         lazy_worker.start(BatchRunner { ch: tx });
-        assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
         worker.stop();
         drop(rx);

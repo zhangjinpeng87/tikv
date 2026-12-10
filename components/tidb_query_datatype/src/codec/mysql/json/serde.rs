@@ -6,18 +6,21 @@ use serde::{
     de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor},
     ser::{Error as SerError, Serialize, SerializeMap, SerializeTuple, Serializer},
 };
-use serde_json::Serializer as JsonSerializer;
+use serde_json::{
+    Serializer as JsonSerializer,
+    ser::{CompactFormatter, Formatter as _},
+};
 
 use super::{Json, JsonRef, JsonType};
-use crate::codec::Error;
+use crate::codec::{Error, convert::ToStringValue};
 
 /// MySQL formatter follows the implementation in TiDB
 /// https://github.com/pingcap/tidb/blob/master/types/json/binary.go
 /// We add a space after `,` and `:`.
 #[derive(Clone, Debug)]
-pub struct MySQLFormatter {}
+pub struct MySqlFormatter {}
 
-impl serde_json::ser::Formatter for MySQLFormatter {
+impl serde_json::ser::Formatter for MySqlFormatter {
     #[inline]
     fn begin_object_value<W>(&mut self, writer: &mut W) -> std::io::Result<()>
     where
@@ -49,19 +52,50 @@ impl serde_json::ser::Formatter for MySQLFormatter {
             writer.write_all(b", ")
         }
     }
-}
 
-impl MySQLFormatter {
-    pub fn new() -> Self {
-        MySQLFormatter {}
+    #[inline]
+    fn write_f32<W>(&mut self, writer: &mut W, value: f32) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        write_mysql_finite_float(writer, value as f64)
+    }
+
+    #[inline]
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        write_mysql_finite_float(writer, value)
     }
 }
 
-impl<'a> ToString for JsonRef<'a> {
-    /// This function is a simple combination and rewrite of serde_json's `to_writer_pretty`
-    fn to_string(&self) -> String {
+impl MySqlFormatter {
+    pub fn new() -> Self {
+        MySqlFormatter {}
+    }
+}
+
+fn write_mysql_finite_float<W>(writer: &mut W, value: f64) -> std::io::Result<()>
+where
+    W: ?Sized + std::io::Write,
+{
+    let mut formatted = Vec::with_capacity(32);
+    CompactFormatter.write_f64(&mut formatted, value)?;
+    if let Some(pos) = formatted.windows(2).position(|window| window == b"e+") {
+        writer.write_all(&formatted[..=pos])?;
+        writer.write_all(&formatted[(pos + 2)..])
+    } else {
+        writer.write_all(&formatted)
+    }
+}
+
+impl ToStringValue for JsonRef<'_> {
+    /// This function is a simple combination and rewrite of serde_json's
+    /// `to_writer_pretty`
+    fn to_string_value(&self) -> String {
         let mut writer = Vec::with_capacity(128);
-        let mut ser = JsonSerializer::with_formatter(&mut writer, MySQLFormatter::new());
+        let mut ser = JsonSerializer::with_formatter(&mut writer, MySqlFormatter::new());
         self.serialize(&mut ser).unwrap();
         unsafe {
             // serde_json will not emit invalid UTF-8
@@ -70,7 +104,7 @@ impl<'a> ToString for JsonRef<'a> {
     }
 }
 
-impl<'a> Serialize for JsonRef<'a> {
+impl Serialize for JsonRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -106,13 +140,46 @@ impl<'a> Serialize for JsonRef<'a> {
                 }
                 tup.end()
             }
+            JsonType::Opaque => {
+                let bytes = self
+                    .get_opaque_bytes()
+                    .map_err(|_| SerError::custom("invalid opaque value"))?;
+                let typ = self
+                    .get_opaque_type()
+                    .map_err(|_| SerError::custom("invalid opaque type code"))?;
+
+                let str = format!(
+                    "base64:type{}:{}",
+                    typ.to_u8().unwrap(),
+                    base64::encode(bytes)
+                );
+                serializer.serialize_str(&str)
+            }
+            JsonType::Date | JsonType::Datetime | JsonType::Timestamp => {
+                let mut time = self
+                    .get_time()
+                    .map_err(|_| SerError::custom("invalid time data"))?;
+                // Printing json datetime/duration will always keep 6 fsp
+                time.maximize_fsp();
+
+                serializer.serialize_str(&time.to_string())
+            }
+            JsonType::Time => {
+                let duration = self
+                    .get_duration()
+                    .map_err(|_| SerError::custom("invalid duration data"))?;
+                // Printing json datetime/duration will always keep 6 fsp
+                let duration = duration.maximize_fsp();
+
+                serializer.serialize_str(&duration.to_string())
+            }
         }
     }
 }
 
-impl ToString for Json {
-    fn to_string(&self) -> String {
-        self.as_ref().to_string()
+impl ToStringValue for Json {
+    fn to_string_value(&self) -> String {
+        self.as_ref().to_string_value()
     }
 }
 
@@ -158,10 +225,10 @@ impl<'de> Visitor<'de> for JsonVisitor {
     where
         E: de::Error,
     {
-        if v > (i64::MAX as u64) {
-            Ok(Json::from_f64(v as f64).map_err(de::Error::custom)?)
+        if v < i64::MAX as u64 {
+            Json::from_i64(v as i64).map_err(de::Error::custom)
         } else {
-            Ok(Json::from_i64(v as i64).map_err(de::Error::custom)?)
+            Json::from_u64(v).map_err(de::Error::custom)
         }
     }
 
@@ -215,12 +282,13 @@ impl<'de> Deserialize<'de> for Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FieldTypeTp;
 
     #[test]
     fn test_from_str_for_object() {
         let jstr1 = r#"{"a": [1, "2", {"aa": "bb"}, 4.0, null], "c": null,"b": true}"#;
         let j1: Json = jstr1.parse().unwrap();
-        let jstr2 = j1.to_string();
+        let jstr2 = j1.to_string_value();
         let expect_str = r#"{"a": [1, "2", {"aa": "bb"}, 4.0, null], "b": true, "c": null}"#;
         assert_eq!(jstr2, expect_str);
     }
@@ -239,8 +307,7 @@ mod tests {
         ];
 
         for json_str in legal_cases {
-            let resp = Json::from_str(json_str);
-            assert!(resp.is_ok());
+            Json::from_str(json_str).unwrap();
         }
 
         let cases = vec![
@@ -252,18 +319,57 @@ mod tests {
                 r#"9223372036854775807"#,
                 Json::from_i64(9223372036854775807),
             ),
+            (
+                r#"9223372036854775808"#,
+                Json::from_u64(9223372036854775808),
+            ),
         ];
 
         for (json_str, json) in cases {
-            let resp = Json::from_str(json_str);
-            assert!(resp.is_ok());
-            assert_eq!(resp.unwrap(), json.unwrap());
+            let resp = Json::from_str(json_str).unwrap();
+            assert_eq!(resp, json.unwrap());
         }
 
         let illegal_cases = vec!["[pxx,apaa]", "hpeheh", ""];
         for json_str in illegal_cases {
             let resp = Json::from_str(json_str);
-            assert!(resp.is_err());
+            resp.unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_to_str() {
+        let legal_cases = vec![
+            (
+                Json::from_kv_pairs(vec![(
+                    b"key",
+                    Json::from_str_val("value").unwrap().as_ref(),
+                )])
+                .unwrap(),
+                r#"{"key": "value"}"#,
+            ),
+            (
+                Json::from_array(vec![
+                    Json::from_str_val("d1").unwrap(),
+                    Json::from_str_val("d2").unwrap(),
+                ])
+                .unwrap(),
+                r#"["d1", "d2"]"#,
+            ),
+            (Json::from_i64(-3).unwrap(), r#"-3"#),
+            (Json::from_i64(3).unwrap(), r#"3"#),
+            (Json::from_f64(3.0).unwrap(), r#"3.0"#),
+            (Json::none().unwrap(), r#"null"#),
+            (Json::from_bool(true).unwrap(), r#"true"#),
+            (Json::from_bool(false).unwrap(), r#"false"#),
+            (
+                Json::from_opaque(FieldTypeTp::VarString, &[0xAB, 0xCD]).unwrap(),
+                r#""base64:type253:q80=""#,
+            ),
+        ];
+
+        for (json, json_str) in legal_cases {
+            assert_eq!(json.to_string_value(), json_str);
         }
     }
 }

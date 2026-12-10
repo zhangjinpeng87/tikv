@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use codec::{buffer::BufferWriter, number::NumberEncoder as _};
 use kvproto::coprocessor::KeyRange;
 use tidb_query_datatype::codec::table;
 use tikv_util::codec::number::NumberEncoder;
@@ -88,7 +89,8 @@ impl Table {
         range
     }
 
-    /// Create a `KeyRange` which select records in the range. The end_handle_id is included.
+    /// Create a `KeyRange` which select records in the range. The end_handle_id
+    /// is included.
     pub fn get_record_range(&self, start_handle_id: i64, end_handle_id: i64) -> KeyRange {
         let mut range = KeyRange::default();
         range.set_start(table::encode_row_key(self.id, start_handle_id));
@@ -103,7 +105,8 @@ impl Table {
         self.get_record_range(handle_id, handle_id)
     }
 
-    /// Create a `KeyRange` which select all index records of a specified index in current table.
+    /// Create a `KeyRange` which select all index records of a specified index
+    /// in current table.
     pub fn get_index_range_all(&self, idx: i64) -> KeyRange {
         let mut range = KeyRange::default();
         let mut buf = Vec::with_capacity(8);
@@ -113,6 +116,13 @@ impl Table {
         buf.encode_i64(i64::MAX).unwrap();
         range.set_end(table::encode_index_seek_key(self.id, idx, &buf));
         range
+    }
+
+    pub fn get_table_prefix(&self) -> Vec<u8> {
+        let mut buf = vec![];
+        buf.write_bytes(table::TABLE_PREFIX).unwrap();
+        buf.write_i64(self.id).unwrap();
+        buf
     }
 }
 

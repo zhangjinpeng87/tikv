@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use engine_traits::{IterOptions, CF_DEFAULT, CF_WRITE, DATA_KEY_PREFIX_LEN};
+use engine_traits::{CF_DEFAULT, CF_WRITE, DATA_KEY_PREFIX_LEN, IterOptions};
 use kvproto::import_sstpb::{DuplicateDetectResponse, KvPair};
 use sst_importer::{Error, Result};
 use tikv_kv::{Iterator as kvIterator, Snapshot};
@@ -40,9 +40,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
         });
         let mut iter_opt = IterOptions::new(Some(l_bound), u_bound, false);
         iter_opt.set_key_only(key_only);
-        let mut iter = snapshot
-            .iter_cf(CF_WRITE, iter_opt)
-            .map_err(from_kv_error)?;
+        let mut iter = snapshot.iter(CF_WRITE, iter_opt).map_err(from_kv_error)?;
         iter.seek(&start_key).map_err(from_kv_error)?;
         Ok(DuplicateDetector {
             snapshot,
@@ -105,29 +103,37 @@ impl<S: Snapshot> DuplicateDetector<S> {
 
         while let Some(current_write) = self.skip_lock_and_rollback(&start_key)? {
             let (current_key, commit_ts) = Key::split_on_ts_for(self.iter.key())?;
-            if current_write.write_type == WriteType::Put {
-                if commit_ts <= self.min_commit_ts
-                    && !current_write
-                        .as_ref()
-                        .check_gc_fence_as_latest_version(self.min_commit_ts)
-                {
+            match current_write.write_type {
+                WriteType::Put => {
+                    if commit_ts <= self.min_commit_ts
+                        && !current_write
+                            .as_ref()
+                            .check_gc_fence_as_latest_version(self.min_commit_ts)
+                    {
+                        self.skip_all_version(&start_key)?;
+                        return Ok(());
+                    }
+
+                    let write_value = if self.key_only {
+                        None
+                    } else {
+                        Some(current_write)
+                    };
+                    if write_info.is_some() {
+                        duplicate_pairs.push(self.make_kv_pair(
+                            &start_key,
+                            write_info.take(),
+                            end_commit_ts,
+                        )?);
+                    }
+                    duplicate_pairs.push(self.make_kv_pair(current_key, write_value, commit_ts)?);
+                }
+                // ignore the KV that is deleted.
+                WriteType::Delete => {
                     self.skip_all_version(&start_key)?;
                     return Ok(());
                 }
-
-                let write_value = if self.key_only {
-                    None
-                } else {
-                    Some(current_write)
-                };
-                if write_info.is_some() {
-                    duplicate_pairs.push(self.make_kv_pair(
-                        &start_key,
-                        write_info.take(),
-                        end_commit_ts,
-                    )?);
-                }
-                duplicate_pairs.push(self.make_kv_pair(current_key, write_value, commit_ts)?);
+                _ => {}
             }
             if commit_ts <= self.min_commit_ts {
                 self.skip_all_version(&start_key)?;
@@ -183,7 +189,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
                         .map_err(from_kv_error)?;
                     match value {
                         Some(val) => pair.set_value(val.to_vec()),
-                        None => return Err(Error::RocksDB("Not found defaultcf value".to_owned())),
+                        None => return Err(Error::RocksDb("Not found defaultcf value".to_owned())),
                     }
                 }
             }
@@ -219,7 +225,7 @@ impl<S: Snapshot> Iterator for DuplicateDetector<S> {
 fn from_kv_error(e: tikv_kv::Error) -> Error {
     match e {
         tikv_kv::Error(box tikv_kv::ErrorInner::Other(err)) => Error::Engine(err),
-        _ => Error::RocksDB("unkown error when request rocksdb".to_owned()),
+        _ => Error::RocksDb("unkown error when request rocksdb".to_owned()),
     }
 }
 
@@ -241,9 +247,9 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        lock_manager::{DummyLockManager, LockManager},
-        txn::commands,
         Storage, TestStorageBuilderApiV1,
+        lock_manager::{LockManager, MockLockManager},
+        txn::commands,
     };
 
     fn prewrite_data<E: Engine, L: LockManager, F: KvFormat>(
@@ -310,7 +316,7 @@ mod tests {
         let start_ts = ts - 1;
         let keys: Vec<Key> = data.iter().map(|(key, _)| Key::from_raw(key)).collect();
         prewrite_data(storage, primary, data, start_ts);
-        let cmd = commands::Commit::new(keys, start_ts.into(), ts.into(), Context::default());
+        let cmd = commands::Commit::new(keys, start_ts.into(), ts.into(), None, Context::default());
         let (tx, rx) = channel();
         storage
             .sched_txn_command(
@@ -352,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_detect() {
-        let storage = TestStorageBuilderApiV1::new(DummyLockManager)
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
             .unwrap();
         let mut data = vec![];
@@ -399,16 +405,18 @@ mod tests {
     }
 
     // There are 40 key-value pairs in db, there are
-    //  [100, 101, 102, 103, 104, 105, 106, 107, 108, 109] with commit timestamp 10
-    //  [104, 105, 106, 107, 108, 109, 110, 111, 112, 113] with commit timestamp 14, these 20 keys
-    //   have existed in db before importing. So we do not think (105,10) is repeated with (105,14).
-    //  [108, 109, 110, 111, 112, 113, 114, 115, 116, 117] with commit timestamp 18
-    //  [112, 113, 114, 115, 116, 117, 118, 119, 120, 121] with commit timestamp 22, these 20 keys
-    // are imported by lightning. So (108,18) is repeated with (108,14), but (108,18) is not repeated
-    // with (108,10).
+    // - [100, 101, 102, 103, 104, 105, 106, 107, 108, 109] with commit timestamp 10
+    // - [104, 105, 106, 107, 108, 109, 110, 111, 112, 113] with commit timestamp
+    //   14, these 20 keys have existed in db before importing. So we do not think
+    //   (105,10) is repeated with (105,14).
+    // - [108, 109, 110, 111, 112, 113, 114, 115, 116, 117] with commit timestamp 18
+    // - [112, 113, 114, 115, 116, 117, 118, 119, 120, 121] with commit timestamp
+    //   22, these 20 keys
+    // are imported by lightning. So (108,18) is repeated with (108,14), but
+    // (108,18) is not repeated with (108,10).
     #[test]
     fn test_duplicate_detect_incremental() {
-        let storage = TestStorageBuilderApiV1::new(DummyLockManager)
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
             .unwrap();
         for &start in &[100, 104, 108, 112] {
@@ -469,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_detect_rollback_and_delete() {
-        let storage = TestStorageBuilderApiV1::new(DummyLockManager)
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
             .unwrap();
         let data = vec![
@@ -490,6 +498,11 @@ mod tests {
         ];
         let snapshot = storage.get_snapshot();
         let detector = DuplicateDetector::new(snapshot, b"0".to_vec(), None, 13, false).unwrap();
+        check_duplicate_data(detector, expected_kvs.clone());
+
+        // in fact lightning will not set min_commit_ts
+        let snapshot = storage.get_snapshot();
+        let detector = DuplicateDetector::new(snapshot, b"0".to_vec(), None, 0, false).unwrap();
         check_duplicate_data(detector, expected_kvs);
     }
 }

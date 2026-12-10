@@ -2,28 +2,25 @@
 
 use tidb_query_common::Result;
 pub use tidb_query_datatype::codec::data_type::{
-    LogicalRows, BATCH_MAX_SIZE, IDENTICAL_LOGICAL_ROWS,
+    BATCH_MAX_SIZE, IDENTICAL_LOGICAL_ROWS, LogicalRows,
 };
 use tidb_query_datatype::{
-    codec::{
-        batch::LazyBatchColumnVec,
-        data_type::{ScalarValue, ScalarValueRef, VectorValue},
-    },
+    codec::{batch::LazyBatchColumnVec, data_type::*},
     expr::EvalContext,
 };
 use tipb::FieldType;
 
 use super::{
-    expr::{RpnExpression, RpnExpressionNode},
     RpnFnCallExtra,
+    expr::{RpnExpression, RpnExpressionNode},
 };
 
 /// Represents a vector value node in the RPN stack.
 ///
 /// It can be either an owned node or a reference node.
 ///
-/// When node comes from a column reference, it is a reference node (both value and field_type
-/// are references).
+/// When node comes from a column reference, it is a reference node (both value
+/// and field_type are references).
 ///
 /// When nodes comes from an evaluated result, it is an owned node.
 #[derive(Debug)]
@@ -38,17 +35,56 @@ pub enum RpnStackNodeVectorValue<'a> {
     },
 }
 
-impl<'a> RpnStackNodeVectorValue<'a> {
+impl RpnStackNodeVectorValue<'_> {
     /// Gets a reference to the inner physical vector value.
     pub fn as_ref(&self) -> &VectorValue {
         match self {
             RpnStackNodeVectorValue::Generated { physical_value, .. } => physical_value,
-            RpnStackNodeVectorValue::Ref { physical_value, .. } => *physical_value,
+            RpnStackNodeVectorValue::Ref { physical_value, .. } => physical_value,
+        }
+    }
+
+    /// Gets the actual vector value.
+    pub fn take_vector_value(self) -> Result<VectorValue> {
+        match self {
+            RpnStackNodeVectorValue::Generated { physical_value } => Ok(physical_value),
+            RpnStackNodeVectorValue::Ref {
+                physical_value,
+                logical_rows,
+                ..
+            } => {
+                // TODO: extract a common util function to do this
+                let mut result_vec = physical_value.clone_empty(logical_rows.len());
+                match_template::match_template! {
+                    TT = [
+                        Int,
+                        Real,
+                        Duration,
+                        Decimal,
+                        DateTime,
+                        Bytes => BytesRef,
+                        Json => JsonRef,
+                        Enum => EnumRef,
+                        Set => SetRef,
+                        VectorFloat32 => VectorFloat32Ref,
+                    ],
+                    match &mut result_vec {
+                        VectorValue::TT(dest_column) => {
+                            let src_ref = TT::borrow_vector_value(physical_value);
+                            for index in logical_rows {
+                                dest_column.push(src_ref.get_option_ref(*index).map(|x| x.into_owned_value()));
+                            }
+                        },
+                    }
+                }
+
+                Ok(result_vec)
+            }
         }
     }
 
     /// Gets a reference to the logical rows.
-    pub fn logical_rows_struct(&self) -> LogicalRows {
+    pub fn logical_rows_struct(&self) -> LogicalRows<'_> {
         match self {
             RpnStackNodeVectorValue::Generated { physical_value } => LogicalRows::Ref {
                 logical_rows: &IDENTICAL_LOGICAL_ROWS[0..physical_value.len()],
@@ -64,24 +100,27 @@ impl<'a> RpnStackNodeVectorValue<'a> {
     }
 }
 
-/// A type for each node in the RPN evaluation stack. It can be one of a scalar value node or a
-/// vector value node. The vector value node can be either an owned vector value or a reference.
+/// A type for each node in the RPN evaluation stack. It can be one of a scalar
+/// value node or a vector value node. The vector value node can be either an
+/// owned vector value or a reference.
 #[derive(Debug)]
 pub enum RpnStackNode<'a> {
-    /// Represents a scalar value. Comes from a constant node in expression list.
+    /// Represents a scalar value. Comes from a constant node in expression
+    /// list.
     Scalar {
         value: &'a ScalarValue,
         field_type: &'a FieldType,
     },
 
-    /// Represents a vector value. Comes from a column reference or evaluated result.
+    /// Represents a vector value. Comes from a column reference or evaluated
+    /// result.
     Vector {
         value: RpnStackNodeVectorValue<'a>,
         field_type: &'a FieldType,
     },
 }
 
-impl<'a> RpnStackNode<'a> {
+impl RpnStackNode<'_> {
     /// Gets the field type.
     #[inline]
     pub fn field_type(&self) -> &FieldType {
@@ -121,9 +160,18 @@ impl<'a> RpnStackNode<'a> {
         matches!(self, RpnStackNode::Vector { .. })
     }
 
+    /// Gets the actual vector value.
+    pub fn take_vector_value(self) -> Result<VectorValue> {
+        match self {
+            RpnStackNode::Scalar { .. } => Err(other_err!("take_vector_value on Scalar variant")),
+            RpnStackNode::Vector { value, .. } => value.take_vector_value(),
+        }
+    }
+
     /// Gets a reference of the element by logical index.
     ///
-    /// If this is a `Scalar` variant, the returned reference will be the same for any index.
+    /// If this is a `Scalar` variant, the returned reference will be the same
+    /// for any index.
     ///
     /// # Panics
     ///
@@ -145,13 +193,15 @@ impl<'a> RpnStackNode<'a> {
 impl RpnExpression {
     /// Evaluates the expression into a vector.
     ///
-    /// If referred columns are not decoded, they will be decoded according to the given schema.
+    /// If referred columns are not decoded, they will be decoded according to
+    /// the given schema.
     ///
     /// # Panics
     ///
     /// Panics if the expression is not valid.
     ///
-    /// Panics when referenced column does not have equal length as specified in `rows`.
+    /// Panics when referenced column does not have equal length as specified in
+    /// `rows`.
     pub fn eval<'a>(
         &'a self,
         ctx: &mut EvalContext,
@@ -160,9 +210,10 @@ impl RpnExpression {
         input_logical_rows: &'a [usize],
         output_rows: usize,
     ) -> Result<RpnStackNode<'a>> {
-        // We iterate two times. The first time we decode all referred columns. The second time
-        // we evaluate. This is to make Rust's borrow checker happy because there will be
-        // mutable reference during the first iteration and we can't keep these references.
+        // We iterate two times. The first time we decode all referred columns. The
+        // second time we evaluate. This is to make Rust's borrow checker happy
+        // because there will be mutable reference during the first iteration
+        // and we can't keep these references.
         self.ensure_columns_decoded(ctx, schema, input_physical_columns, input_logical_rows)?;
         self.eval_decoded(
             ctx,
@@ -182,23 +233,20 @@ impl RpnExpression {
         input_physical_columns: &'a mut LazyBatchColumnVec,
         input_logical_rows: &[usize],
     ) -> Result<()> {
-        for node in self.as_ref() {
-            if let RpnExpressionNode::ColumnRef { offset, .. } = node {
-                input_physical_columns[*offset].ensure_decoded(
-                    ctx,
-                    &schema[*offset],
-                    LogicalRows::from_slice(input_logical_rows),
-                )?;
-            }
+        let logical_rows = LogicalRows::from_slice(input_logical_rows);
+        for &offset in self.referenced_column_offsets() {
+            input_physical_columns[offset].ensure_decoded(ctx, &schema[offset], logical_rows)?;
         }
         Ok(())
     }
 
-    /// Evaluates the expression into a stack node. The input columns must be already decoded.
+    /// Evaluates the expression into a stack node. The input columns must be
+    /// already decoded.
     ///
-    /// It differs from `eval` in that `eval_decoded` needn't receive a mutable reference
-    /// to `LazyBatchColumnVec`. However, since `eval_decoded` doesn't decode columns,
-    /// it will panic if referred columns are not decoded.
+    /// It differs from `eval` in that `eval_decoded` needn't receive a mutable
+    /// reference to `LazyBatchColumnVec`. However, since `eval_decoded`
+    /// doesn't decode columns, it will panic if referred columns are not
+    /// decoded.
     ///
     /// # Panics
     ///
@@ -206,7 +254,8 @@ impl RpnExpression {
     ///
     /// Panics if referred columns are not decoded.
     ///
-    /// Panics when referenced column does not have equal length as specified in `rows`.
+    /// Panics when referenced column does not have equal length as specified in
+    /// `rows`.
     pub fn eval_decoded<'a>(
         &'a self,
         ctx: &mut EvalContext,
@@ -217,60 +266,127 @@ impl RpnExpression {
     ) -> Result<RpnStackNode<'a>> {
         assert!(output_rows > 0);
         assert!(output_rows <= BATCH_MAX_SIZE);
+
+        // A single-node expression does not need the temporary RPN stack below.
+        // This is especially common for short-circuit arguments such as constants
+        // and column references, so evaluate it directly to avoid a heap allocation.
+        // TODO: Maybe import SmallVec is better?
+        if self.len() == 1 {
+            let (_, result) = Self::eval_one_node(
+                ctx,
+                schema,
+                input_physical_columns,
+                input_logical_rows,
+                output_rows,
+                &self.as_ref()[0],
+                &[],
+            )?;
+            return Ok(result);
+        }
+
+        // TODO: Is this stack can be reused?
         let mut stack = Vec::with_capacity(self.len());
 
         for node in self.as_ref() {
-            match node {
-                RpnExpressionNode::Constant { value, field_type } => {
-                    stack.push(RpnStackNode::Scalar { value, field_type });
-                }
-                RpnExpressionNode::ColumnRef { offset } => {
-                    let field_type = &schema[*offset];
-                    let decoded_physical_column = input_physical_columns[*offset].decoded();
-                    assert_eq!(input_logical_rows.len(), output_rows);
-                    stack.push(RpnStackNode::Vector {
+            let (consumed_args, result) = Self::eval_one_node(
+                ctx,
+                schema,
+                input_physical_columns,
+                input_logical_rows,
+                output_rows,
+                node,
+                &stack,
+            )?;
+            stack.truncate(stack.len() - consumed_args);
+            stack.push(result);
+        }
+
+        assert_eq!(stack.len(), 1);
+        Ok(stack.into_iter().next().unwrap())
+    }
+
+    #[inline]
+    fn eval_one_node<'a>(
+        ctx: &mut EvalContext,
+        schema: &'a [FieldType],
+        input_physical_columns: &'a LazyBatchColumnVec,
+        input_logical_rows: &'a [usize],
+        output_rows: usize,
+        node: &'a RpnExpressionNode,
+        stack: &[RpnStackNode<'a>],
+    ) -> Result<(usize, RpnStackNode<'a>)> {
+        match node {
+            RpnExpressionNode::Constant { value, field_type } => {
+                Ok((0, RpnStackNode::Scalar { value, field_type }))
+            }
+            RpnExpressionNode::ColumnRef { offset } => {
+                let field_type = &schema[*offset];
+                let decoded_physical_column = input_physical_columns[*offset].decoded();
+                assert_eq!(input_logical_rows.len(), output_rows);
+                Ok((
+                    0,
+                    RpnStackNode::Vector {
                         value: RpnStackNodeVectorValue::Ref {
                             physical_value: decoded_physical_column,
                             logical_rows: input_logical_rows,
                         },
                         field_type,
-                    });
-                }
-                RpnExpressionNode::FnCall {
-                    func_meta,
-                    args_len,
-                    field_type: ret_field_type,
-                    metadata,
-                } => {
-                    // Suppose that we have function call `Foo(A, B, C)`, the RPN nodes looks like
-                    // `[A, B, C, Foo]`.
-                    // Now we receives a function call `Foo`, so there are `[A, B, C]` in the stack
-                    // as the last several elements. We will directly use the last N (N = number of
-                    // arguments) elements in the stack as function arguments.
-                    assert!(stack.len() >= *args_len);
-                    let stack_slice_begin = stack.len() - *args_len;
-                    let stack_slice = &stack[stack_slice_begin..];
-                    let mut call_extra = RpnFnCallExtra { ret_field_type };
-                    let ret = (func_meta.fn_ptr)(
-                        ctx,
-                        output_rows,
-                        stack_slice,
-                        &mut call_extra,
-                        &**metadata,
-                    )?;
-                    stack.truncate(stack_slice_begin);
-                    stack.push(RpnStackNode::Vector {
+                    },
+                ))
+            }
+            RpnExpressionNode::ShortCircuitFnCall {
+                func_meta,
+                args,
+                field_type,
+            } => {
+                let ret = (func_meta.fn_ptr)(
+                    ctx,
+                    schema,
+                    input_physical_columns,
+                    input_logical_rows,
+                    output_rows,
+                    args,
+                )?;
+                Ok((
+                    0,
+                    RpnStackNode::Vector {
+                        value: RpnStackNodeVectorValue::Generated {
+                            physical_value: ret,
+                        },
+                        field_type,
+                    },
+                ))
+            }
+            RpnExpressionNode::FnCall {
+                func_meta,
+                args_len,
+                field_type: ret_field_type,
+                metadata,
+            } => {
+                // Suppose that we have a function call `Foo(A, B, C)`, the RPN nodes look like
+                // `[A, B, C, Foo]`. The last N stack elements are its arguments.
+                assert!(stack.len() >= *args_len);
+                let stack_slice_begin = stack.len() - *args_len;
+                let stack_slice = &stack[stack_slice_begin..];
+                let mut call_extra = RpnFnCallExtra { ret_field_type };
+                let ret = (func_meta.fn_ptr)(
+                    ctx,
+                    output_rows,
+                    stack_slice,
+                    &mut call_extra,
+                    &**metadata,
+                )?;
+                Ok((
+                    *args_len,
+                    RpnStackNode::Vector {
                         value: RpnStackNodeVectorValue::Generated {
                             physical_value: ret,
                         },
                         field_type: ret_field_type,
-                    });
-                }
+                    },
+                ))
             }
         }
-
-        assert_eq!(stack.len(), 1);
-        Ok(stack.into_iter().next().unwrap())
     }
 }
 
@@ -278,23 +394,47 @@ impl RpnExpression {
 mod tests {
     #![allow(clippy::float_cmp)]
 
-    use test::{black_box, Bencher};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use test::{Bencher, black_box};
     use tidb_query_codegen::rpn_fn;
     use tidb_query_common::Result;
     use tidb_query_datatype::{
+        EvalType, FieldTypeAccessor, FieldTypeTp,
         codec::{
             batch::LazyBatchColumn,
             data_type::*,
             datum::{Datum, DatumEncoder},
         },
-        expr::EvalContext,
-        EvalType, FieldTypeAccessor, FieldTypeTp,
+        expr::{EvalConfig, EvalContext, Flag},
     };
-    use tipb::FieldType;
+    use tipb::{FieldType, ScalarFuncSig};
     use tipb_helper::ExprDefBuilder;
 
     use super::*;
-    use crate::{impl_arithmetic::*, impl_compare::*, RpnExpressionBuilder, RpnFnMeta};
+    use crate::{RpnExpressionBuilder, RpnFnMeta, impl_arithmetic::*, impl_compare::*};
+
+    static SHORT_CIRCUIT_RHS_EVAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn short_circuit_context() -> EvalContext {
+        EvalContext::new(Arc::new(EvalConfig::from_flag(
+            Flag::ENABLE_SHORT_CIRCUIT_EXPRESSION,
+        )))
+    }
+
+    #[rpn_fn(nullable)]
+    fn short_circuit_counted_identity(v: Option<&Int>) -> Result<Option<Int>> {
+        SHORT_CIRCUIT_RHS_EVAL_COUNT.fetch_add(1, Ordering::SeqCst);
+        Ok(v.copied())
+    }
+
+    #[rpn_fn(nullable)]
+    fn short_circuit_unreachable(_v: Option<&Int>) -> Result<Option<Int>> {
+        unreachable!("short-circuited argument must not be evaluated")
+    }
 
     /// Single constant node
     #[test]
@@ -312,6 +452,409 @@ mod tests {
             Real::new(1.5).ok().as_ref()
         );
         assert_eq!(val.field_type().as_accessor().tp(), FieldTypeTp::Double);
+    }
+
+    #[test]
+    fn test_logical_short_circuit_skips_rhs_rows() {
+        use tipb::{Expr, ScalarFuncSig};
+
+        fn fn_mapper(expr: &Expr) -> Result<RpnFnMeta> {
+            if expr.get_sig() == ScalarFuncSig::CastIntAsInt {
+                return Ok(short_circuit_counted_identity_fn_meta());
+            }
+            crate::map_expr_node_to_rpn_func(expr)
+        }
+
+        fn int_column(values: &[Option<Int>]) -> LazyBatchColumn {
+            let mut col =
+                LazyBatchColumn::decoded_with_capacity_and_tp(values.len(), EvalType::Int);
+            for value in values {
+                col.mut_decoded().push_int(*value);
+            }
+            col
+        }
+
+        fn run_case(
+            sig: ScalarFuncSig,
+            lhs: &[Option<Int>],
+            rhs: &[Option<Int>],
+            logical_rows: &[usize],
+            expected: &[Option<Int>],
+            expected_rhs_eval_count: usize,
+        ) {
+            let node = ExprDefBuilder::scalar_func(sig, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                .push_child(
+                    ExprDefBuilder::scalar_func(ScalarFuncSig::CastIntAsInt, FieldTypeTp::LongLong)
+                        .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong)),
+                )
+                .build();
+            let mut ctx = short_circuit_context();
+            let exp = RpnExpressionBuilder::build_from_expr_tree_with_fn_mapper_and_ctx(
+                node, &mut ctx, fn_mapper, 2,
+            )
+            .unwrap();
+            let mut columns = LazyBatchColumnVec::from(vec![int_column(lhs), int_column(rhs)]);
+            let schema = &[FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
+
+            SHORT_CIRCUIT_RHS_EVAL_COUNT.store(0, Ordering::SeqCst);
+            let result = exp
+                .eval(
+                    &mut ctx,
+                    schema,
+                    &mut columns,
+                    logical_rows,
+                    logical_rows.len(),
+                )
+                .unwrap();
+
+            assert_eq!(
+                result.vector_value().unwrap().as_ref().to_int_vec(),
+                expected
+            );
+            assert_eq!(
+                SHORT_CIRCUIT_RHS_EVAL_COUNT.load(Ordering::SeqCst),
+                expected_rhs_eval_count
+            );
+        }
+
+        run_case(
+            ScalarFuncSig::LogicalAnd,
+            &[
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(2),
+                Some(2),
+                Some(2),
+                None,
+                None,
+                None,
+            ],
+            &[
+                Some(0),
+                Some(3),
+                None,
+                Some(0),
+                Some(3),
+                None,
+                Some(0),
+                Some(3),
+                None,
+            ],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                None,
+                Some(0),
+                None,
+                None,
+            ],
+            6,
+        );
+        run_case(
+            ScalarFuncSig::LogicalOr,
+            &[
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(2),
+                Some(2),
+                Some(2),
+                None,
+                None,
+                None,
+            ],
+            &[
+                Some(0),
+                Some(3),
+                None,
+                Some(0),
+                Some(3),
+                None,
+                Some(0),
+                Some(3),
+                None,
+            ],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[
+                Some(0),
+                Some(1),
+                None,
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(1),
+                None,
+            ],
+            6,
+        );
+        run_case(
+            ScalarFuncSig::LogicalOr,
+            &[Some(1), Some(0), None, Some(2), Some(0)],
+            &[Some(0), Some(0), Some(1), None, None],
+            &[4, 0, 2, 3, 1],
+            &[None, Some(1), Some(1), Some(1), Some(0)],
+            3,
+        );
+    }
+
+    #[test]
+    fn test_constant_short_circuit_skips_all_rhs_rows() {
+        use tipb::{Expr, ScalarFuncSig};
+
+        fn fn_mapper(expr: &Expr) -> Result<RpnFnMeta> {
+            if expr.get_sig() == ScalarFuncSig::CastIntAsInt {
+                return Ok(short_circuit_unreachable_fn_meta());
+            }
+            crate::map_expr_node_to_rpn_func(expr)
+        }
+
+        let node = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+            .push_child(ExprDefBuilder::constant_int(1))
+            .push_child(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::CastIntAsInt, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::constant_int(0)),
+            )
+            .build();
+        let mut ctx = short_circuit_context();
+        let exp = RpnExpressionBuilder::build_from_expr_tree_with_fn_mapper_and_ctx(
+            node, &mut ctx, fn_mapper, 0,
+        )
+        .unwrap();
+        let mut columns = LazyBatchColumnVec::empty();
+
+        let result = exp.eval(&mut ctx, &[], &mut columns, &[], 10).unwrap();
+
+        assert_eq!(
+            result.vector_value().unwrap().as_ref().to_int_vec(),
+            vec![Some(1); 10]
+        );
+    }
+
+    #[test]
+    fn test_constant_short_circuit_without_logical_rows() {
+        use tipb::ScalarFuncSig;
+
+        fn constant(value: Option<Int>) -> ExprDefBuilder {
+            match value {
+                Some(value) => ExprDefBuilder::constant_int(value),
+                None => ExprDefBuilder::constant_null(FieldTypeTp::LongLong),
+            }
+        }
+
+        fn run_case(sig: ScalarFuncSig, lhs: Option<Int>, rhs: Option<Int>, expected: Option<Int>) {
+            let node = ExprDefBuilder::scalar_func(sig, FieldTypeTp::LongLong)
+                .push_child(constant(lhs))
+                .push_child(constant(rhs))
+                .build();
+            let mut ctx = short_circuit_context();
+            let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 0).unwrap();
+            let mut columns = LazyBatchColumnVec::empty();
+
+            let result = exp.eval(&mut ctx, &[], &mut columns, &[], 3).unwrap();
+
+            assert_eq!(
+                result.vector_value().unwrap().as_ref().to_int_vec(),
+                vec![expected; 3]
+            );
+        }
+
+        run_case(ScalarFuncSig::LogicalOr, Some(0), Some(1), Some(1));
+        run_case(ScalarFuncSig::LogicalAnd, Some(1), Some(0), Some(0));
+        run_case(ScalarFuncSig::LogicalOr, None, Some(1), Some(1));
+        run_case(ScalarFuncSig::LogicalAnd, None, Some(0), Some(0));
+        run_case(ScalarFuncSig::LogicalOr, None, Some(0), None);
+        run_case(ScalarFuncSig::LogicalAnd, None, Some(1), None);
+    }
+
+    #[test]
+    fn test_short_circuit_suppresses_cast_warning() {
+        fn run_case(flag: Flag) -> usize {
+            let node = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::constant_int(1))
+                .push_child(
+                    ExprDefBuilder::scalar_func(
+                        ScalarFuncSig::CastStringAsInt,
+                        FieldTypeTp::LongLong,
+                    )
+                    .push_child(ExprDefBuilder::constant_bytes(b"invalid-int".to_vec())),
+                )
+                .build();
+            let mut ctx = EvalContext::new(Arc::new(EvalConfig::from_flag(flag)));
+            let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 0).unwrap();
+            let mut columns = LazyBatchColumnVec::empty();
+
+            let result = exp.eval(&mut ctx, &[], &mut columns, &[], 3).unwrap();
+            assert_eq!(
+                result.vector_value().unwrap().as_ref().to_int_vec(),
+                vec![Some(1); 3]
+            );
+            ctx.warnings.warning_cnt
+        }
+
+        assert_eq!(
+            run_case(Flag::ENABLE_SHORT_CIRCUIT_EXPRESSION | Flag::TRUNCATE_AS_WARNING),
+            0
+        );
+        assert!(run_case(Flag::TRUNCATE_AS_WARNING) > 0);
+    }
+
+    #[test]
+    fn test_normal_parent_consumes_short_circuit_result() {
+        use tipb::ScalarFuncSig;
+
+        let node = ExprDefBuilder::scalar_func(ScalarFuncSig::PlusInt, FieldTypeTp::LongLong)
+            .push_child(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                    .push_child(
+                        ExprDefBuilder::scalar_func(
+                            ScalarFuncSig::CastIntAsInt,
+                            FieldTypeTp::LongLong,
+                        )
+                        .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong)),
+                    ),
+            )
+            .push_child(ExprDefBuilder::constant_int(10))
+            .build();
+        let mut ctx = short_circuit_context();
+        let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 2).unwrap();
+        let mut columns = LazyBatchColumnVec::from(vec![
+            VectorValue::Int(vec![Some(0), Some(1), None].into()),
+            VectorValue::Int(vec![Some(0), None, Some(0)].into()),
+        ]);
+        let schema = &[FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
+        let result = exp
+            .eval(&mut ctx, schema, &mut columns, &[2, 0, 1], 3)
+            .unwrap();
+
+        assert_eq!(
+            result.vector_value().unwrap().as_ref().to_int_vec(),
+            &[None, Some(10), Some(11)]
+        );
+    }
+
+    #[test]
+    fn test_nested_mixed_short_circuit_calls() {
+        use tipb::ScalarFuncSig;
+
+        let node = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalAnd, FieldTypeTp::LongLong)
+            .push_child(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                    .push_child(
+                        ExprDefBuilder::scalar_func(
+                            ScalarFuncSig::CastIntAsInt,
+                            FieldTypeTp::LongLong,
+                        )
+                        .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong)),
+                    ),
+            )
+            .push_child(ExprDefBuilder::column_ref(2, FieldTypeTp::LongLong))
+            .build();
+        let mut ctx = short_circuit_context();
+        let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 3).unwrap();
+        let mut columns = LazyBatchColumnVec::from(vec![
+            VectorValue::Int(vec![Some(1), Some(0), None, Some(0)].into()),
+            VectorValue::Int(vec![Some(0), Some(0), Some(0), None].into()),
+            VectorValue::Int(vec![Some(1), Some(1), Some(0), Some(1)].into()),
+        ]);
+        let schema = &[
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+        ];
+        let result = exp
+            .eval(&mut ctx, schema, &mut columns, &[3, 1, 2, 0], 4)
+            .unwrap();
+
+        assert_eq!(
+            result.vector_value().unwrap().as_ref().to_int_vec(),
+            &[None, Some(0), Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn test_flattened_short_circuit_call() {
+        use tipb::ScalarFuncSig;
+
+        let node = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+            .push_child(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                    .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong)),
+            )
+            .push_child(ExprDefBuilder::column_ref(2, FieldTypeTp::LongLong))
+            .build();
+        let mut ctx = short_circuit_context();
+        let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 3).unwrap();
+        let mut columns = LazyBatchColumnVec::from(vec![
+            VectorValue::Int(vec![Some(1), Some(0), None, Some(0)].into()),
+            VectorValue::Int(vec![Some(0), Some(0), Some(0), None].into()),
+            VectorValue::Int(vec![Some(0), Some(1), Some(1), Some(0)].into()),
+        ]);
+        let schema = &[
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+        ];
+        let result = exp
+            .eval(&mut ctx, schema, &mut columns, &[3, 1, 2, 0], 4)
+            .unwrap();
+
+        assert_eq!(
+            result.vector_value().unwrap().as_ref().to_int_vec(),
+            &[None, Some(1), Some(1), Some(1)]
+        );
+    }
+
+    #[test]
+    fn test_flattened_short_circuit_multiple_partial_compactions() {
+        use tipb::ScalarFuncSig;
+
+        let node = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+            .push_child(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                    .push_child(
+                        ExprDefBuilder::scalar_func(
+                            ScalarFuncSig::LogicalOr,
+                            FieldTypeTp::LongLong,
+                        )
+                        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                        .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong)),
+                    )
+                    .push_child(ExprDefBuilder::column_ref(2, FieldTypeTp::LongLong)),
+            )
+            .push_child(ExprDefBuilder::column_ref(3, FieldTypeTp::LongLong))
+            .build();
+        let mut ctx = short_circuit_context();
+        let exp = RpnExpressionBuilder::build_from_expr_tree(node, &mut ctx, 4).unwrap();
+        let mut columns = LazyBatchColumnVec::from(vec![
+            VectorValue::Int(vec![Some(1), Some(0), None, Some(0), Some(0), Some(1)].into()),
+            VectorValue::Int(vec![Some(0); 6].into()),
+            VectorValue::Int(vec![Some(0), Some(1), Some(0), Some(0), Some(1), Some(0)].into()),
+            VectorValue::Int(vec![Some(0); 6].into()),
+        ]);
+        let schema = &[
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+        ];
+        let result = exp
+            .eval(&mut ctx, schema, &mut columns, &[5, 2, 0, 4, 1, 3], 6)
+            .unwrap();
+
+        assert_eq!(
+            result.vector_value().unwrap().as_ref().to_int_vec(),
+            &[Some(1), None, Some(1), Some(1), Some(1), Some(0)]
+        );
     }
 
     /// Creates fixture to be used in `test_eval_single_column_node_xxx`.
@@ -400,7 +943,8 @@ mod tests {
         assert_eq!(val.field_type().as_accessor().tp(), FieldTypeTp::Double);
     }
 
-    /// Single column node but row numbers in `eval()` does not match column length, should panic.
+    /// Single column node but row numbers in `eval()` does not match column
+    /// length, should panic.
     #[test]
     fn test_eval_single_column_node_mismatch_rows() {
         let (columns, logical_rows, schema) = new_single_column_node_fixture();
@@ -414,7 +958,7 @@ mod tests {
             // smaller row number
             let _ = exp.eval(&mut ctx, &schema, &mut c, &logical_rows, 4);
         });
-        assert!(hooked_eval.is_err());
+        hooked_eval.unwrap_err();
 
         let mut c = columns;
         let exp = RpnExpressionBuilder::new_for_test()
@@ -425,7 +969,7 @@ mod tests {
             // larger row number
             let _ = exp.eval(&mut ctx, &schema, &mut c, &logical_rows, 6);
         });
-        assert!(hooked_eval.is_err());
+        hooked_eval.unwrap_err();
     }
 
     /// Single function call node (i.e. nullary function)
@@ -725,8 +1269,8 @@ mod tests {
         assert_eq!(val.field_type().as_accessor().tp(), FieldTypeTp::LongLong);
     }
 
-    /// Binary function (arguments are both raw columns). The same column is referred multiple times
-    /// and it should be Ok.
+    /// Binary function (arguments are both raw columns). The same column is
+    /// referred multiple times and it should be Ok.
     #[test]
     fn test_eval_binary_function_raw_column() {
         /// foo(v1, v2) performs v1 * v2.
@@ -919,7 +1463,7 @@ mod tests {
         let hooked_eval = panic_hook::recover_safe(|| {
             let _ = exp.eval(&mut ctx, &[], &mut columns, &[], 3);
         });
-        assert!(hooked_eval.is_err());
+        hooked_eval.unwrap_err();
     }
 
     /// Irregular RPN expression (contains unused node). Should panic.
@@ -943,7 +1487,7 @@ mod tests {
         let hooked_eval = panic_hook::recover_safe(|| {
             let _ = exp.eval(&mut ctx, &[], &mut columns, &[], 3);
         });
-        assert!(hooked_eval.is_err());
+        hooked_eval.unwrap_err();
     }
 
     /// Eval type does not match. Should panic.
@@ -965,7 +1509,7 @@ mod tests {
         let hooked_eval = panic_hook::recover_safe(|| {
             let _ = exp.eval(&mut ctx, &[], &mut columns, &[], 3);
         });
-        assert!(hooked_eval.is_err());
+        hooked_eval.unwrap_err();
     }
 
     /// Parse from an expression tree then evaluate.
@@ -1080,6 +1624,7 @@ mod tests {
         use tipb::{Expr, ScalarFuncSig};
 
         #[allow(clippy::trivially_copy_pass_by_ref)]
+        #[allow(clippy::extra_unused_type_parameters)]
         #[rpn_fn(capture = [metadata], metadata_mapper = prepare_a::<T>)]
         fn fn_a_nonnull<T: Evaluable + EvaluableRet>(
             metadata: &i64,
@@ -1089,6 +1634,7 @@ mod tests {
             Ok(Some(v + *metadata))
         }
 
+        #[allow(clippy::extra_unused_type_parameters)]
         fn prepare_a<T: Evaluable>(_expr: &mut Expr) -> Result<i64> {
             Ok(42)
         }
@@ -1214,6 +1760,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_take_vector_value() {
+        let scalar_node = RpnStackNode::Scalar {
+            value: &ScalarValue::Real(Real::new(10.0).ok()),
+            field_type: &FieldTypeTp::Double.into(),
+        };
+        scalar_node.take_vector_value().unwrap_err();
+
+        let mut column = VectorValue::with_capacity(10, EvalType::Real);
+        column.push_real(Real::new(10.0).ok());
+        column.push_real(None);
+        column.push_real(Real::new(20.0).ok());
+        let vector_generate_node = RpnStackNode::Vector {
+            value: (RpnStackNodeVectorValue::Generated {
+                physical_value: (column),
+            }),
+            field_type: &FieldTypeTp::Double.into(),
+        };
+        let taked_value = vector_generate_node
+            .take_vector_value()
+            .unwrap()
+            .to_real_vec();
+        assert_eq!(taked_value[0].is_some_and(|x| x == 10.0), true);
+        assert_eq!(taked_value[1].is_none(), true);
+        assert_eq!(taked_value[2].is_some_and(|x| x == 20.0), true);
+
+        let mut column2 = VectorValue::with_capacity(10, EvalType::Real);
+        column2.push_real(Real::new(10.0).ok());
+        column2.push_real(None);
+        column2.push_real(Real::new(20.0).ok());
+        column2.push_real(Real::new(40.0).ok());
+        column2.push_real(None);
+        let logical_rows = vec![0, 1, 3];
+        let vector_generate_node = RpnStackNode::Vector {
+            value: (RpnStackNodeVectorValue::Ref {
+                physical_value: &column2,
+                logical_rows: &logical_rows,
+            }),
+            field_type: &FieldTypeTp::Double.into(),
+        };
+        let taked_value = vector_generate_node
+            .take_vector_value()
+            .unwrap()
+            .to_real_vec();
+        assert_eq!(taked_value[0].is_some_and(|x| x == 10.0), true);
+        assert_eq!(taked_value[1].is_none(), true);
+        assert_eq!(taked_value[2].is_some_and(|x| x == 40.0), true);
+    }
+
     #[bench]
     fn bench_eval_plus_1024_rows(b: &mut Bencher) {
         let mut columns = LazyBatchColumnVec::from(vec![{
@@ -1235,14 +1830,15 @@ mod tests {
 
         profiler::start("./bench_eval_plus_1024_rows.profile");
         b.iter(|| {
-            let result = black_box(&exp).eval(
-                black_box(&mut ctx),
-                black_box(schema),
-                black_box(&mut columns),
-                black_box(&logical_rows),
-                black_box(1024),
-            );
-            assert!(result.is_ok());
+            black_box(&exp)
+                .eval(
+                    black_box(&mut ctx),
+                    black_box(schema),
+                    black_box(&mut columns),
+                    black_box(&logical_rows),
+                    black_box(1024),
+                )
+                .unwrap();
         });
         profiler::stop();
     }
@@ -1262,7 +1858,7 @@ mod tests {
             .push_column_ref_for_test(0)
             .push_column_ref_for_test(0)
             .push_fn_call_for_test(
-                compare_fn_meta::<BasicComparer<Int, CmpOpLE>>(),
+                compare_fn_meta::<BasicComparer<Int, CmpOpLe>>(),
                 2,
                 FieldTypeTp::LongLong,
             )
@@ -1272,14 +1868,15 @@ mod tests {
 
         profiler::start("./eval_compare_1024_rows.profile");
         b.iter(|| {
-            let result = black_box(&exp).eval(
-                black_box(&mut ctx),
-                black_box(schema),
-                black_box(&mut columns),
-                black_box(&logical_rows),
-                black_box(1024),
-            );
-            assert!(result.is_ok());
+            black_box(&exp)
+                .eval(
+                    black_box(&mut ctx),
+                    black_box(schema),
+                    black_box(&mut columns),
+                    black_box(&logical_rows),
+                    black_box(1024),
+                )
+                .unwrap();
         });
         profiler::stop();
     }
@@ -1299,7 +1896,7 @@ mod tests {
             .push_column_ref_for_test(0)
             .push_column_ref_for_test(0)
             .push_fn_call_for_test(
-                compare_fn_meta::<BasicComparer<Int, CmpOpLE>>(),
+                compare_fn_meta::<BasicComparer<Int, CmpOpLe>>(),
                 2,
                 FieldTypeTp::LongLong,
             )
@@ -1309,14 +1906,15 @@ mod tests {
 
         profiler::start("./bench_eval_compare_5_rows.profile");
         b.iter(|| {
-            let result = black_box(&exp).eval(
-                black_box(&mut ctx),
-                black_box(schema),
-                black_box(&mut columns),
-                black_box(&logical_rows),
-                black_box(5),
-            );
-            assert!(result.is_ok());
+            black_box(&exp)
+                .eval(
+                    black_box(&mut ctx),
+                    black_box(schema),
+                    black_box(&mut columns),
+                    black_box(&logical_rows),
+                    black_box(5),
+                )
+                .unwrap();
         });
         profiler::stop();
     }
@@ -1327,9 +1925,9 @@ mod benches {
     use tidb_query_codegen::rpn_fn;
     use tidb_query_common::Result;
     use tidb_query_datatype::{
+        EvalType, FieldTypeTp,
         codec::{batch::LazyBatchColumn, data_type::*},
         expr::EvalContext,
-        EvalType, FieldTypeTp,
     };
 
     use super::*;

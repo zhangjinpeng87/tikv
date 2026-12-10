@@ -3,7 +3,7 @@
 use std::{
     fmt::{self, Display, Formatter},
     fs::{self, DirEntry, File, OpenOptions},
-    io::{self, Error, ErrorKind, Write},
+    io::{self, Error, Write},
     path::{Path, PathBuf},
 };
 
@@ -11,18 +11,16 @@ use chrono::{DateTime, Duration, Local};
 
 use crate::{
     config::{ReadableDuration, ReadableSize},
+    thread_name_prefix::ARCHIVE_WORKER_THREAD,
     worker::{LazyWorker, Runnable},
 };
 
 /// Opens log file with append mode. Creates a new log file if it doesn't exist.
 fn open_log_file(path: impl AsRef<Path>) -> io::Result<File> {
     let path = path.as_ref();
-    let parent = path.parent().ok_or_else(|| {
-        Error::new(
-            ErrorKind::Other,
-            "Unable to get parent directory of log file",
-        )
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::other("Unable to get parent directory of log file"))?;
     if !parent.is_dir() {
         fs::create_dir_all(parent)?
     }
@@ -41,18 +39,21 @@ pub trait Rotator: Send {
     /// Return if the file need to be rotated.
     fn should_rotate(&self) -> bool;
 
-    /// Call by operator, update rotators' state while the operator try to write some data.
+    /// Call by operator, update rotators' state while the operator try to write
+    /// some data.
     fn on_write(&mut self, data: &[u8]) -> io::Result<()>;
 
-    /// Call by operator, update rotators' state while the operator execute a rotation.
+    /// Call by operator, update rotators' state while the operator execute a
+    /// rotation.
     fn on_rotate(&mut self) -> io::Result<()>;
 }
 
 /// This `FileLogger` will iterate over a series of `Rotators`,
 /// once the context trigger the `Rotator`, it will execute a rotation.
 ///
-/// After rotating, the original log file would be renamed to "{original name}.{"%Y-%m-%dT%H-%M-%S%.3f"}".
-/// Note: log file will *not* be compressed or otherwise modified.
+/// After rotating, the original log file would be renamed to "{original
+/// name}.{"%Y-%m-%dT%H-%M-%S%.3f"}". Note: log file will *not* be compressed or
+/// otherwise modified.
 pub struct RotatingFileLogger {
     path: PathBuf,
     file: File,
@@ -98,7 +99,7 @@ impl RotatingFileLoggerBuilder {
 
     pub fn build(mut self) -> io::Result<RotatingFileLogger> {
         let file = open_log_file(&self.path)?;
-        let mut worker = LazyWorker::new("archive-worker");
+        let mut worker = LazyWorker::new(ARCHIVE_WORKER_THREAD);
         assert!(worker.start(Runner::new(&self.path, self.max_backups, self.max_days)));
         worker.scheduler().schedule(Task::Archive).unwrap();
 
@@ -131,7 +132,7 @@ impl Write for RotatingFileLogger {
                 self.file.flush()?;
 
                 let new_path = (self.rename)(&self.path)?;
-                fs::rename(&self.path, &new_path)?;
+                fs::rename(&self.path, new_path)?;
                 self.file = open_log_file(&self.path)?;
 
                 // Updates all rotators' states.
@@ -255,10 +256,10 @@ impl Runner {
         let mut logs = Vec::new();
         for f in fs::read_dir(&self.log_dir)? {
             let f = f?;
-            if f.file_type()?.is_file() {
-                if let Some(dt) = dt_from_file_name(f.path().as_path(), &self.file_name) {
-                    logs.push(LogInfo { f, dt });
-                }
+            if f.file_type()?.is_file()
+                && let Some(dt) = dt_from_file_name(f.path().as_path(), &self.file_name)
+            {
+                logs.push(LogInfo { f, dt });
             }
         }
         logs.sort_by(|l1, l2| l2.dt.cmp(&l1.dt));
@@ -297,7 +298,7 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, ops::Add, time::Duration};
+    use std::{ffi::OsStr, io::ErrorKind, ops::Add, time::Duration};
 
     use tempfile::TempDir;
 
@@ -373,7 +374,7 @@ mod tests {
 
         // Rename failed.
         logger.write_all(&[0xff; 1025]).unwrap();
-        assert!(logger.flush().is_err());
+        logger.flush().unwrap_err();
 
         // dropping the logger still should not panic.
         drop(logger);

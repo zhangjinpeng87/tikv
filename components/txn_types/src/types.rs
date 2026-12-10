@@ -5,6 +5,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use bitflags::bitflags;
 use byteorder::{ByteOrder, NativeEndian};
 use collections::HashMap;
+use fail::fail_point;
 use kvproto::kvrpcpb::{self, Assertion};
 use tikv_util::{
     codec,
@@ -13,6 +14,7 @@ use tikv_util::{
         bytes::BytesEncoder,
         number::{self, NumberEncoder},
     },
+    memory::HeapSize,
 };
 
 use super::timestamp::TimeStamp;
@@ -22,17 +24,50 @@ pub const SHORT_VALUE_MAX_LEN: usize = 255;
 pub const SHORT_VALUE_PREFIX: u8 = b'v';
 
 pub fn is_short_value(value: &[u8]) -> bool {
+    fail_point!("is_short_value_always_false", |_| { false });
     value.len() <= SHORT_VALUE_MAX_LEN
 }
 
 /// Value type which is essentially raw bytes.
 pub type Value = Vec<u8>;
 
+/// Value with more information such as commit timestamp.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValueEntry {
+    pub value: Value,
+    /// The commit timestamp of the value.
+    /// `None` means the commit timestamp unknown.
+    pub commit_ts: Option<TimeStamp>,
+}
+
+impl ValueEntry {
+    #[inline]
+    pub fn new(value: Value, commit_ts: Option<TimeStamp>) -> Self {
+        ValueEntry { value, commit_ts }
+    }
+
+    /// Creates a `ValueEntry` from only a `Value`,
+    /// with other attributes not present.
+    ///
+    /// Please use `ValueEntry::new` instead if commit_ts or other attributes
+    /// are required to make the value complete.
+    #[inline]
+    pub fn from_value(value: Value) -> Self {
+        ValueEntry {
+            value,
+            commit_ts: None,
+        }
+    }
+}
+
 /// Key-value pair type.
 ///
 /// The value is simply raw bytes; the key is a little bit tricky, which is
 /// encoded bytes.
 pub type KvPair = (Vec<u8>, Value);
+
+/// Key-value pair entry type.
+pub type KvPairEntry = (Vec<u8>, ValueEntry);
 
 /// Key type.
 ///
@@ -59,7 +94,8 @@ impl Key {
         Key(encoded)
     }
 
-    /// Creates a key from raw bytes but returns None if the key is an empty slice.
+    /// Creates a key from raw bytes but returns None if the key is an empty
+    /// slice.
     #[inline]
     pub fn from_raw_maybe_unbounded(key: &[u8]) -> Option<Key> {
         if key.is_empty() {
@@ -89,7 +125,8 @@ impl Key {
         Key(encoded_key)
     }
 
-    /// Creates a key with reserved capacity for timestamp from encoded bytes slice.
+    /// Creates a key with reserved capacity for timestamp from encoded bytes
+    /// slice.
     #[inline]
     pub fn from_encoded_slice(encoded_key: &[u8]) -> Key {
         let mut k = Vec::with_capacity(encoded_key.len() + number::U64_SIZE);
@@ -117,6 +154,12 @@ impl Key {
         self
     }
 
+    /// Appending a `u64` timestamp to input key.
+    #[inline]
+    pub fn append_ts_inplace(&mut self, ts: TimeStamp) {
+        self.0.encode_u64_desc(ts.into_inner()).unwrap();
+    }
+
     /// Gets the timestamp contained in this key.
     ///
     /// Preconditions: the caller must ensure this is actually a timestamped
@@ -128,7 +171,8 @@ impl Key {
 
     /// Creates a new key by truncating the timestamp from this key.
     ///
-    /// Preconditions: the caller must ensure this is actually a timestamped key.
+    /// Preconditions: the caller must ensure this is actually a timestamped
+    /// key.
     #[inline]
     pub fn truncate_ts(mut self) -> Result<Key, codec::Error> {
         let len = self.0.len();
@@ -183,14 +227,24 @@ impl Key {
         Ok(number::decode_u64_desc(&mut ts)?.into())
     }
 
-    /// Whether the user key part of a ts encoded key `ts_encoded_key` equals to the encoded
-    /// user key `user_key`.
+    /// Decode the timestamp from a ts encoded key and return in bytes.
+    #[inline]
+    pub fn decode_ts_bytes_from(key: &[u8]) -> Result<&[u8], codec::Error> {
+        let len = key.len();
+        if len < number::U64_SIZE {
+            return Err(codec::Error::KeyLength);
+        }
+        Ok(&key[key.len() - number::U64_SIZE..])
+    }
+
+    /// Whether the user key part of a ts encoded key `ts_encoded_key` equals to
+    /// the encoded user key `user_key`.
     ///
-    /// There is an optimization in this function, which is to compare the last 8 encoded bytes
-    /// first before comparing the rest. It is because in TiDB many records are ended with an 8
-    /// byte row id and in many situations only this part is different when calling this function.
-    //
-    // TODO: If the last 8 byte is memory aligned, it would be better.
+    /// There is an optimization in this function, which is to compare the last
+    /// 8 encoded bytes first before comparing the rest. It is because in TiDB
+    /// many records are ended with an 8 byte row id and in many situations only
+    /// this part is different when calling this function. TODO: If the last
+    /// 8 byte is memory aligned, it would be better.
     #[inline]
     pub fn is_user_key_eq(ts_encoded_key: &[u8], user_key: &[u8]) -> bool {
         let user_key_len = user_key.len();
@@ -199,8 +253,8 @@ impl Key {
         }
         if user_key_len >= number::U64_SIZE {
             // We compare last 8 bytes as u64 first, then compare the rest.
-            // TODO: Can we just use == to check the left part and right part? `memcmp` might
-            //       be smart enough.
+            // TODO: Can we just use == to check the left part and right part? `memcmp`
+            // might be smart enough.
             let left = NativeEndian::read_u64(&ts_encoded_key[user_key_len - 8..]);
             let right = NativeEndian::read_u64(&user_key[user_key_len - 8..]);
             if left != right {
@@ -227,6 +281,10 @@ impl Key {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl Clone for Key {
@@ -251,21 +309,29 @@ impl Display for Key {
     }
 }
 
+impl HeapSize for Key {
+    fn approximate_heap_size(&self) -> usize {
+        self.0.approximate_heap_size()
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum MutationType {
     Put,
     Delete,
     Lock,
+    SharedLock,
     Insert,
     Other,
 }
 
 /// A row mutation.
 ///
-/// It may also carry an `Assertion` field, which means it has such an *assertion* to the data
-/// (the key already exist or not exist). The assertion should pass if the mutation (in a prewrite
-/// request) is going to be finished successfully, otherwise it indicates there should be some bug
-/// causing the attempt to write wrong data.
+/// It may also carry an `Assertion` field, which means it has such an
+/// *assertion* to the data (the key already exist or not exist). The assertion
+/// should pass if the mutation (in a prewrite request) is going to be finished
+/// successfully, otherwise it indicates there should be some bug causing the
+/// attempt to write wrong data.
 #[derive(Clone)]
 pub enum Mutation {
     /// Put `Value` into `Key`, overwriting any existing value.
@@ -274,6 +340,11 @@ pub enum Mutation {
     Delete(Key, Assertion),
     /// Set a lock on `Key`.
     Lock(Key, Assertion),
+    /// Set a shared lock on `Key`.
+    ///
+    /// This variant is only used by shared pessimistic locks so we can
+    /// distinguish them from normal lock mutations.
+    SharedLock(Key, Assertion),
     /// Put `Value` into `Key` if `Key` does not yet exist.
     ///
     /// Returns `kvrpcpb::KeyError::AlreadyExists` if the key already exists.
@@ -282,6 +353,18 @@ pub enum Mutation {
     ///
     /// Returns `kvrpcpb::KeyError::AlreadyExists` if the key already exists.
     CheckNotExists(Key, Assertion),
+}
+
+impl HeapSize for Mutation {
+    fn approximate_heap_size(&self) -> usize {
+        match self {
+            Mutation::Put(kv, _) | Mutation::Insert(kv, _) => kv.approximate_heap_size(),
+            Mutation::Delete(k, _)
+            | Mutation::CheckNotExists(k, _)
+            | Mutation::Lock(k, _)
+            | Mutation::SharedLock(k, _) => k.approximate_heap_size(),
+        }
+    }
 }
 
 impl Debug for Mutation {
@@ -293,12 +376,12 @@ impl Debug for Mutation {
 impl Display for Mutation {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Mutation::Put((key, value), assertion) => write!(
+            // TODO: find a proper way to print values, debug printing them in the log
+            //       may result in large files.
+            Mutation::Put((key, _), assertion) => write!(
                 f,
-                "Put key:{:?} value:{:?} assertion:{:?}",
-                key,
-                &log_wrappers::Value::value(value),
-                assertion
+                "Put key:{:?} value:skipped assertion:{:?}",
+                key, assertion
             ),
             Mutation::Delete(key, assertion) => {
                 write!(f, "Delete key:{:?} assertion:{:?}", key, assertion)
@@ -306,12 +389,15 @@ impl Display for Mutation {
             Mutation::Lock(key, assertion) => {
                 write!(f, "Lock key:{:?} assertion:{:?}", key, assertion)
             }
-            Mutation::Insert((key, value), assertion) => write!(
+            Mutation::SharedLock(key, assertion) => {
+                write!(f, "SharedLock key:{:?} assertion:{:?}", key, assertion)
+            }
+            // TODO: find a proper way to print values, debug printing them in the log
+            //       may result in large files.
+            Mutation::Insert((key, _), assertion) => write!(
                 f,
-                "Put key:{:?} value:{:?} assertion:{:?}",
-                key,
-                &log_wrappers::Value::value(value),
-                assertion
+                "Put key:{:?} value:skipped assertion:{:?}",
+                key, assertion
             ),
             Mutation::CheckNotExists(key, assertion) => {
                 write!(f, "CheckNotExists key:{:?} assertion:{:?}", key, assertion)
@@ -326,6 +412,7 @@ impl Mutation {
             Mutation::Put((ref key, _), _) => key,
             Mutation::Delete(ref key, _) => key,
             Mutation::Lock(ref key, _) => key,
+            Mutation::SharedLock(ref key, _) => key,
             Mutation::Insert((ref key, _), _) => key,
             Mutation::CheckNotExists(ref key, _) => key,
         }
@@ -336,6 +423,7 @@ impl Mutation {
             Mutation::Put(..) => MutationType::Put,
             Mutation::Delete(..) => MutationType::Delete,
             Mutation::Lock(..) => MutationType::Lock,
+            Mutation::SharedLock(..) => MutationType::SharedLock,
             Mutation::Insert(..) => MutationType::Insert,
             _ => MutationType::Other,
         }
@@ -346,6 +434,7 @@ impl Mutation {
             Mutation::Put((key, value), _) => (key, Some(value)),
             Mutation::Delete(key, _) => (key, None),
             Mutation::Lock(key, _) => (key, None),
+            Mutation::SharedLock(key, _) => (key, None),
             Mutation::Insert((key, value), _) => (key, Some(value)),
             Mutation::CheckNotExists(key, _) => (key, None),
         }
@@ -367,6 +456,7 @@ impl Mutation {
             Mutation::Put(_, assertion) => assertion,
             Mutation::Delete(_, assertion) => assertion,
             Mutation::Lock(_, assertion) => assertion,
+            Mutation::SharedLock(_, assertion) => assertion,
             Mutation::Insert(_, assertion) => assertion,
             Mutation::CheckNotExists(_, assertion) => assertion,
         }
@@ -377,6 +467,7 @@ impl Mutation {
             Mutation::Put(_, ref mut assertion) => assertion,
             Mutation::Delete(_, ref mut assertion) => assertion,
             Mutation::Lock(_, ref mut assertion) => assertion,
+            Mutation::SharedLock(_, ref mut assertion) => assertion,
             Mutation::Insert(_, ref mut assertion) => assertion,
             Mutation::CheckNotExists(_, ref mut assertion) => assertion,
         } = assertion;
@@ -395,6 +486,11 @@ impl Mutation {
     /// Creates a Lock mutation with none assertion.
     pub fn make_lock(key: Key) -> Self {
         Mutation::Lock(key, Assertion::None)
+    }
+
+    /// Creates a SharedLock mutation with none assertion.
+    pub fn make_shared_lock(key: Key) -> Self {
+        Mutation::SharedLock(key, Assertion::None)
     }
 
     /// Creates a Insert mutation with none assertion.
@@ -417,6 +513,9 @@ impl From<kvrpcpb::Mutation> for Mutation {
             ),
             kvrpcpb::Op::Del => Mutation::Delete(Key::from_raw(m.get_key()), m.get_assertion()),
             kvrpcpb::Op::Lock => Mutation::Lock(Key::from_raw(m.get_key()), m.get_assertion()),
+            kvrpcpb::Op::SharedLock => {
+                Mutation::SharedLock(Key::from_raw(m.get_key()), m.get_assertion())
+            }
             kvrpcpb::Op::Insert => Mutation::Insert(
                 (Key::from_raw(m.get_key()), m.take_value()),
                 m.get_assertion(),
@@ -429,9 +528,9 @@ impl From<kvrpcpb::Mutation> for Mutation {
     }
 }
 
-/// `OldValue` is used by cdc to read the previous value associated with some key during the
-/// prewrite process.
-#[derive(Debug, Clone, PartialEq)]
+/// `OldValue` is used by cdc to read the previous value associated with some
+/// key during the prewrite process.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum OldValue {
     /// A real `OldValue`.
     Value { value: Value },
@@ -440,16 +539,11 @@ pub enum OldValue {
     /// `None` means we don't found a previous value.
     None,
     /// The user doesn't care about the previous value.
+    #[default]
     Unspecified,
-    /// Not sure whether the old value exists or not. users can seek CF_WRITE to the give position
-    /// to take a look.
+    /// Not sure whether the old value exists or not. users can seek CF_WRITE to
+    /// the give position to take a look.
     SeekWrite(Key),
-}
-
-impl Default for OldValue {
-    fn default() -> Self {
-        OldValue::Unspecified
-    }
 }
 
 impl OldValue {
@@ -470,7 +564,8 @@ impl OldValue {
         }
     }
 
-    /// The finalized `OldValue::Value` content, or `None` for `OldValue::Unspecified`.
+    /// The finalized `OldValue::Value` content, or `None` for
+    /// `OldValue::Unspecified`.
     ///
     /// # Panics
     ///
@@ -496,10 +591,23 @@ impl OldValue {
 }
 
 // Returned by MvccTxn when extra_op is set to kvrpcpb::ExtraOp::ReadOldValue.
-// key with current ts -> (short value of the prev txn, start ts of the prev txn).
-// The value of the map will be None when the mutation is `Insert`.
+// key with current ts -> (short value of the prev txn, start ts of the prev
+// txn). The value of the map will be None when the mutation is `Insert`.
 // MutationType is the type of mutation of the current write.
 pub type OldValues = HashMap<Key, (OldValue, Option<MutationType>)>;
+
+pub fn insert_old_value_if_resolved(
+    old_values: &mut OldValues,
+    key: Key,
+    start_ts: TimeStamp,
+    old_value: OldValue,
+    mutation_type: Option<MutationType>,
+) {
+    if old_value.resolved() {
+        let key = key.append_ts(start_ts);
+        old_values.insert(key, (old_value, mutation_type));
+    }
+}
 
 // Extra data fields filled by kvrpcpb::ExtraOp.
 #[derive(Default, Debug, Clone)]
@@ -508,11 +616,22 @@ pub struct TxnExtra {
     // Marks that this transaction is a 1PC transaction. RaftKv should set this flag
     // in the raft command request.
     pub one_pc: bool,
+    // Marks that this transaction is allowed in the flashback state.
+    pub allowed_in_flashback: bool,
 }
 
 impl TxnExtra {
     pub fn is_empty(&self) -> bool {
         self.old_values.is_empty()
+    }
+
+    pub fn size(&self) -> usize {
+        let mut result = 0;
+        for (key, value) in &self.old_values {
+            result += key.len();
+            result += value.0.size();
+        }
+        result + std::mem::size_of::<Self>()
     }
 }
 
@@ -532,6 +651,10 @@ bitflags! {
         /// Indicates this request is a transfer leader command that needs to be proposed
         /// like a normal command.
         const TRANSFER_LEADER_PROPOSAL = 0b00000100;
+        /// Indicates this request is a flashback transaction.
+        const FLASHBACK = 0b00001000;
+        /// Indicates the relevant tablet has been flushed, and we can propose split now.
+        const PRE_FLUSH_FINISHED = 0b00010000;
     }
 }
 
@@ -545,6 +668,75 @@ impl WriteBatchFlags {
             Some(f) => f,
         }
     }
+}
+
+/// The position info of the last actual write (PUT or DELETE) of a LOCK record.
+/// Note that if the last change is a DELETE, its LastChange can be either
+/// Exist(which points to it) or NotExist.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub enum LastChange {
+    #[default]
+    Unknown,
+    /// The pointer may point to a PUT or a DELETE record.
+    Exist {
+        /// The commit TS of the latest PUT/DELETE record
+        last_change_ts: TimeStamp,
+        /// The estimated number of versions that need skipping from this record
+        /// to find the latest PUT/DELETE record. Note this could be inaccurate.
+        estimated_versions_to_last_change: u64,
+    },
+    /// Either there is no previous write of the key or the last write is a
+    /// DELETE.
+    NotExist,
+}
+
+impl LastChange {
+    pub fn make_exist(last_change_ts: TimeStamp, estimated_versions_to_last_change: u64) -> Self {
+        assert!(!last_change_ts.is_zero());
+        assert!(estimated_versions_to_last_change > 0);
+        LastChange::Exist {
+            last_change_ts,
+            estimated_versions_to_last_change,
+        }
+    }
+
+    // How `LastChange` is stored.
+    // (1) ts == 0 && version == 0 means Unknown.
+    // (2) ts == 0 && version > 0 means NotExist. In current implementation version
+    // is set to 1. In older implementations it can be any positive integer. So
+    // we accept any positive when deserializing.
+    // (3) ts > 0 && version > 0 means Exist.
+
+    pub fn to_parts(&self) -> (TimeStamp, u64) {
+        match self {
+            LastChange::Unknown => (TimeStamp::zero(), 0),
+            LastChange::Exist {
+                last_change_ts,
+                estimated_versions_to_last_change,
+            } => (*last_change_ts, *estimated_versions_to_last_change),
+            LastChange::NotExist => (TimeStamp::zero(), 1),
+        }
+    }
+
+    pub fn from_parts(last_change_ts: TimeStamp, estimated_versions_to_last_change: u64) -> Self {
+        if last_change_ts.is_zero() {
+            if estimated_versions_to_last_change > 0 {
+                LastChange::NotExist
+            } else {
+                LastChange::Unknown
+            }
+        } else {
+            Self::make_exist(last_change_ts, estimated_versions_to_last_change)
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub enum CommitRole {
+    /// Indicates it commits the primary key in request.
+    Primary,
+    /// Indicates it commits the secondary key(s) in request.
+    Secondary,
 }
 
 #[cfg(test)]
@@ -567,17 +759,15 @@ mod tests {
     #[test]
     fn test_flags_panic() {
         for _ in 0..100 {
-            assert!(
-                panic_hook::recover_safe(|| {
-                    // r must be an invalid flags if it is not zero
-                    let r = rand::random::<u64>() & !WriteBatchFlags::all().bits();
-                    WriteBatchFlags::from_bits_check(r);
-                    if r == 0 {
-                        panic!("panic for zero");
-                    }
-                })
-                .is_err()
-            );
+            panic_hook::recover_safe(|| {
+                // r must be an invalid flags if it is not zero
+                let r = rand::random::<u64>() & !WriteBatchFlags::all().bits();
+                WriteBatchFlags::from_bits_check(r);
+                if r == 0 {
+                    panic!("panic for zero");
+                }
+            })
+            .unwrap_err();
         }
     }
 
@@ -668,7 +858,7 @@ mod tests {
             let shorter_encoded = Key::from_encoded_slice(&encoded.0[..encoded_len - 9]);
             assert!(!shorter_encoded.is_encoded_from(&raw));
             let mut longer_encoded = encoded.as_encoded().clone();
-            longer_encoded.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 0xFF]);
+            longer_encoded.extend([0, 0, 0, 0, 0, 0, 0, 0, 0xFF]);
             let longer_encoded = Key::from_encoded(longer_encoded);
             assert!(!longer_encoded.is_encoded_from(&raw));
 
@@ -693,6 +883,45 @@ mod tests {
         ];
         for (old_value, v) in cases {
             assert_eq!(old_value.resolved(), v);
+        }
+    }
+
+    #[test]
+    fn test_append_ts() {
+        let cases = vec![
+            (
+                Key::from_encoded(b"abc".to_vec()),
+                TimeStamp::from(100),
+                Key::from_encoded(vec![
+                    b'a', b'b', b'c', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x9B,
+                ]),
+            ),
+            (
+                Key::from_raw(b"z"),
+                TimeStamp::from(1000),
+                Key::from_encoded(vec![
+                    b'z', 0, 0, 0, 0, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC, 0x17,
+                ]),
+            ),
+        ];
+        for (key, ts, key_with_ts) in cases {
+            assert_eq!(key.clone().append_ts(ts), key_with_ts);
+            let mut another_key = key.clone();
+            another_key.append_ts_inplace(ts);
+            assert_eq!(another_key, key_with_ts);
+        }
+    }
+
+    #[test]
+    fn test_serialize_last_change() {
+        let objs = vec![
+            LastChange::Unknown,
+            LastChange::NotExist,
+            LastChange::make_exist(100.into(), 3),
+        ];
+        for obj in objs {
+            let (ts, versions) = obj.to_parts();
+            assert_eq!(obj, LastChange::from_parts(ts, versions));
         }
     }
 }

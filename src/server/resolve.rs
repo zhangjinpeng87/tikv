@@ -1,24 +1,37 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    error::Error as StdError,
     fmt::{self, Display, Formatter},
-    marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
 use collections::HashMap;
-use engine_traits::KvEngine;
 use kvproto::replication_modepb::ReplicationMode;
-use pd_client::{take_peer_address, PdClient};
-use raftstore::{router::RaftStoreRouter, store::GlobalReplicationState};
+use pd_client::{PdClient, take_peer_address};
+use raftstore::store::GlobalReplicationState;
+use thiserror::Error;
+use tikv_kv::RaftExtension;
 use tikv_util::{
     time::Instant,
     worker::{Runnable, Scheduler, Worker},
 };
 
-use super::{metrics::*, Result};
+use super::metrics::*;
 
 const STORE_ADDRESS_REFRESH_SECONDS: u64 = 60;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("{0:?}")]
+    Other(#[from] Box<dyn StdError + Sync + Send>),
+    #[error("store {0} is not found in PD")]
+    StoreNotFound(u64),
+    #[error("store {0} has been removed")]
+    StoreTombstone(u64),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 pub type Callback = Box<dyn FnOnce(Result<String>) + Send>;
 
@@ -52,24 +65,21 @@ struct StoreAddr {
 }
 
 /// A runner for resolving store addresses.
-struct Runner<T, RR, E>
+struct Runner<T, R>
 where
     T: PdClient,
-    RR: RaftStoreRouter<E>,
-    E: KvEngine,
+    R: RaftExtension,
 {
     pd_client: Arc<T>,
     store_addrs: HashMap<u64, StoreAddr>,
     state: Arc<Mutex<GlobalReplicationState>>,
-    router: RR,
-    engine: PhantomData<E>,
+    router: R,
 }
 
-impl<T, RR, E> Runner<T, RR, E>
+impl<T, R> Runner<T, R>
 where
     T: PdClient,
-    RR: RaftStoreRouter<E>,
-    E: KvEngine,
+    R: RaftExtension,
 {
     fn resolve(&mut self, store_id: u64) -> Result<String> {
         if let Some(s) = self.store_addrs.get(&store_id) {
@@ -99,9 +109,23 @@ where
             // it explicitly.
             Err(pd_client::Error::StoreTombstone(_)) => {
                 RESOLVE_STORE_COUNTER_STATIC.tombstone.inc();
-                return Err(box_err!("store {} has been removed", store_id));
+                self.router.report_store_maybe_tombstone(store_id);
+                return Err(Error::StoreTombstone(store_id));
             }
-            Err(e) => return Err(box_err!(e)),
+            Err(e) => {
+                // PD returns the same not-found error when a store has not
+                // registered yet and when its tombstone record has been
+                // removed. Treat it as retryable because the two cases can't
+                // be distinguished from this response.
+                if format!("{:?}", e).contains("not found") {
+                    RESOLVE_STORE_COUNTER_STATIC.not_found.inc();
+                    // Keep address resolution retryable, but let raftstore-v2
+                    // clean up existing peer-removal records for this store.
+                    self.router.report_store_maybe_tombstone(store_id);
+                    return Err(Error::StoreNotFound(store_id));
+                }
+                return Err(box_err!(e));
+            }
         };
         let mut group_id = None;
         let mut state = self.state.lock().unwrap();
@@ -128,11 +152,10 @@ where
     }
 }
 
-impl<T, RR, E> Runnable for Runner<T, RR, E>
+impl<T, R> Runnable for Runner<T, R>
 where
     T: PdClient,
-    RR: RaftStoreRouter<E>,
-    E: KvEngine,
+    R: RaftExtension,
 {
     type Task = Task;
     fn run(&mut self, task: Task) {
@@ -157,15 +180,14 @@ impl PdStoreAddrResolver {
 }
 
 /// Creates a new `PdStoreAddrResolver`.
-pub fn new_resolver<T, RR: 'static, E>(
+pub fn new_resolver<T, R>(
     pd_client: Arc<T>,
     worker: &Worker,
-    router: RR,
+    router: R,
 ) -> (PdStoreAddrResolver, Arc<Mutex<GlobalReplicationState>>)
 where
     T: PdClient + 'static,
-    RR: RaftStoreRouter<E>,
-    E: KvEngine,
+    R: RaftExtension + 'static,
 {
     let state = Arc::new(Mutex::new(GlobalReplicationState::default()));
     let runner = Runner {
@@ -173,7 +195,6 @@ where
         store_addrs: HashMap::default(),
         state: state.clone(),
         router,
-        engine: PhantomData,
     };
     let scheduler = worker.start("addr-resolver", runner);
     let resolver = PdStoreAddrResolver::new(scheduler);
@@ -188,18 +209,44 @@ impl StoreAddrResolver for PdStoreAddrResolver {
     }
 }
 
+#[derive(Clone)]
+pub struct MockStoreAddrResolver {
+    pub resolve_fn: Arc<dyn Fn(u64, Callback) -> Result<()> + Send + Sync>,
+}
+
+impl StoreAddrResolver for MockStoreAddrResolver {
+    fn resolve(&self, store_id: u64, cb: Callback) -> Result<()> {
+        (self.resolve_fn)(store_id, cb)
+    }
+}
+
+impl Default for MockStoreAddrResolver {
+    fn default() -> MockStoreAddrResolver {
+        MockStoreAddrResolver {
+            resolve_fn: Arc::new(|_, _| unimplemented!()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        marker::PhantomData, net::SocketAddr, ops::Sub, str::FromStr, sync::Arc, thread,
+        net::SocketAddr,
+        ops::Sub,
+        str::FromStr,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        thread,
         time::Duration,
     };
 
     use collections::HashMap;
-    use engine_test::kv::KvTestEngine;
+    use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
     use kvproto::metapb;
     use pd_client::{PdClient, Result};
-    use raftstore::router::RaftStoreBlackHole;
+    use tikv_kv::RaftExtension;
 
     use super::*;
 
@@ -210,8 +257,28 @@ mod tests {
         store: metapb::Store,
     }
 
+    #[derive(Clone, Default)]
+    struct MockExtension {
+        maybe_tombstone_store_id: Arc<AtomicU64>,
+    }
+
+    impl RaftExtension for MockExtension {
+        fn report_store_maybe_tombstone(&self, store_id: u64) {
+            self.maybe_tombstone_store_id
+                .store(store_id, Ordering::SeqCst);
+        }
+    }
+
     impl PdClient for MockPdClient {
-        fn get_store(&self, _: u64) -> Result<metapb::Store> {
+        fn get_store(&self, store_id: u64) -> Result<metapb::Store> {
+            if store_id == u64::MAX {
+                return Err(pd_client::Error::Grpc(GrpcError::RpcFailure(
+                    RpcStatus::with_message(
+                        RpcStatusCode::UNAVAILABLE,
+                        format!("invalid store ID {}, not found", store_id,),
+                    ),
+                )));
+            }
             if self.store.get_state() == metapb::StoreState::Tombstone {
                 // Simulate the behavior of `get_store` in pd client.
                 return Err(pd_client::Error::StoreTombstone(format!(
@@ -236,7 +303,7 @@ mod tests {
         store
     }
 
-    fn new_runner(store: metapb::Store) -> Runner<MockPdClient, RaftStoreBlackHole, KvTestEngine> {
+    fn new_runner(store: metapb::Store) -> Runner<MockPdClient, MockExtension> {
         let client = MockPdClient {
             start: Instant::now(),
             store,
@@ -245,8 +312,7 @@ mod tests {
             pd_client: Arc::new(client),
             store_addrs: HashMap::default(),
             state: Default::default(),
-            router: RaftStoreBlackHole,
-            engine: PhantomData,
+            router: MockExtension::default(),
         }
     }
 
@@ -256,21 +322,51 @@ mod tests {
     fn test_resolve_store_state_up() {
         let store = new_store(STORE_ADDR, metapb::StoreState::Up);
         let runner = new_runner(store);
-        assert!(runner.get_address(0).is_ok());
+        runner.get_address(0).unwrap();
     }
 
     #[test]
     fn test_resolve_store_state_offline() {
         let store = new_store(STORE_ADDR, metapb::StoreState::Offline);
         let runner = new_runner(store);
-        assert!(runner.get_address(0).is_ok());
+        runner.get_address(0).unwrap();
     }
 
     #[test]
     fn test_resolve_store_state_tombstone() {
         let store = new_store(STORE_ADDR, metapb::StoreState::Tombstone);
+        let store_id = store.get_id();
         let runner = new_runner(store);
-        assert!(runner.get_address(0).is_err());
+        assert!(matches!(
+            runner.get_address(store_id),
+            Err(Error::StoreTombstone(id)) if id == store_id
+        ));
+        assert_eq!(
+            runner
+                .router
+                .maybe_tombstone_store_id
+                .load(Ordering::SeqCst),
+            store_id
+        );
+    }
+
+    #[test]
+    fn test_resolve_store_with_not_found_err() {
+        let mut store = new_store(STORE_ADDR, metapb::StoreState::default());
+        store.set_id(u64::MAX);
+        let store_id = store.get_id();
+        let runner = new_runner(store);
+        assert!(matches!(
+            runner.get_address(store_id),
+            Err(Error::StoreNotFound(id)) if id == store_id
+        ));
+        assert_eq!(
+            runner
+                .router
+                .maybe_tombstone_store_id
+                .load(Ordering::SeqCst),
+            store_id
+        );
     }
 
     #[test]

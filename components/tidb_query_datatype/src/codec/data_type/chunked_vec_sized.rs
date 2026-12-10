@@ -1,6 +1,6 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use super::{bit_vec::BitVec, ChunkRef, ChunkedVec, Evaluable, EvaluableRet, UnsafeRefInto};
+use super::{ChunkRef, ChunkedVec, Evaluable, EvaluableRet, UnsafeRefInto, bit_vec::BitVec};
 use crate::impl_chunked_vec_common;
 
 /// A vector storing `Option<T>` with a compact layout.
@@ -9,10 +9,11 @@ use crate::impl_chunked_vec_common;
 /// in that structure itself. This includes `Int`, `Real`, `Decimal`,
 /// `DateTime` and `Duration` in copr framework.
 ///
-/// Inside `ChunkedVecSized`, `bitmap` indicates if an element at given index is null,
-/// and `data` stores actual data. If the element at given index is null (or `None`),
-/// the corresponding `bitmap` bit is false, and `data` stores zero value for
-/// that element. Otherwise, `data` stores actual data, and `bitmap` bit is true.
+/// Inside `ChunkedVecSized`, `bitmap` indicates if an element at given index is
+/// null, and `data` stores actual data. If the element at given index is null
+/// (or `None`), the corresponding `bitmap` bit is false, and `data` stores zero
+/// value for that element. Otherwise, `data` stores actual data, and `bitmap`
+/// bit is true.
 #[derive(Debug, PartialEq, Clone)]
 pub struct ChunkedVecSized<T: Sized> {
     data: Vec<T>,
@@ -28,6 +29,29 @@ impl<T: Sized + Clone> ChunkedVecSized<T> {
             Some(&self.data[idx])
         } else {
             None
+        }
+    }
+}
+
+impl<T: Sized + Default> ChunkedVecSized<T> {
+    /// Replaces the value at `idx` while keeping the data and validity bitmap
+    /// layouts in sync.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of bounds.
+    #[inline]
+    pub fn set(&mut self, idx: usize, value: Option<T>) {
+        assert!(idx < self.data.len());
+        match value {
+            Some(value) => {
+                self.data[idx] = value;
+                self.bitmap.replace(idx, true);
+            }
+            None => {
+                self.data[idx] = T::default();
+                self.bitmap.replace(idx, false);
+            }
         }
     }
 }
@@ -104,7 +128,7 @@ impl<T: Clone> From<Vec<Option<T>>> for ChunkedVecSized<T> {
     }
 }
 
-impl<'a, T: Evaluable> UnsafeRefInto<&'static ChunkedVecSized<T>> for &'a ChunkedVecSized<T> {
+impl<T: Evaluable> UnsafeRefInto<&'static ChunkedVecSized<T>> for &ChunkedVecSized<T> {
     unsafe fn unsafe_into(self) -> &'static ChunkedVecSized<T> {
         std::mem::transmute(self)
     }
@@ -203,6 +227,21 @@ mod tests {
         assert_eq!(x.get(3), None);
         assert_eq!(x.len(), 4);
         assert!(!x.is_empty());
+    }
+
+    #[test]
+    fn test_set() {
+        let mut x = ChunkedVecSized::<Int>::from_slice(&[Some(1), None, Some(3)]);
+
+        x.set(0, None);
+        x.set(1, Some(2));
+        x.set(2, Some(4));
+
+        assert_eq!(x.to_vec(), vec![None, Some(2), Some(4)]);
+        assert_eq!(
+            x,
+            ChunkedVecSized::<Int>::from_slice(&[None, Some(2), Some(4)])
+        );
     }
 
     #[test]

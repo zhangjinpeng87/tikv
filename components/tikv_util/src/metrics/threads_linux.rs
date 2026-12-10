@@ -1,7 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     sync::Mutex,
     time::Duration,
 };
@@ -9,9 +9,9 @@ use std::{
 use collections::HashMap;
 use procinfo::pid;
 use prometheus::{
-    self,
+    self, GaugeVec, IntGaugeVec, Opts,
     core::{Collector, Desc},
-    proto, GaugeVec, IntGaugeVec, Opts,
+    proto,
 };
 
 use crate::{
@@ -214,7 +214,8 @@ impl Collector for ThreadsCollector {
     }
 }
 
-/// Sanitizes the thread name. Keeps `a-zA-Z0-9_:`, replaces `-` and ` ` with `_`, and drops the others.
+/// Sanitizes the thread name. Keeps `a-zA-Z0-9_:`, replaces `-` and ` ` with
+/// `_`, and drops the others.
 ///
 /// Examples:
 ///
@@ -264,7 +265,7 @@ fn state_to_str(state: &pid::State) -> &str {
 }
 
 fn to_io_err(s: String) -> Error {
-    Error::new(ErrorKind::Other, s)
+    Error::other(s)
 }
 
 #[inline]
@@ -368,7 +369,8 @@ impl ThreadInfoStatistics {
                 self.tid_names.entry(tid).or_insert(name);
 
                 // To get a percentage result,
-                // we pre-multiply `cpu_time` by 100 here rather than inside the `update_metric`.
+                // we pre-multiply `cpu_time` by 100 here rather than inside the
+                // `update_metric`.
                 let cpu_time = thread::linux::cpu_total(&stat) * 100.0;
                 update_metric(
                     &mut self.metrics_total.cpu_times,
@@ -577,36 +579,36 @@ mod tests {
         let pid = thread::process_id();
         let tids: Vec<_> = thread::thread_ids(pid).unwrap();
         for tid in tids {
-            if let Ok(stat) = thread::full_thread_stat(pid, tid) {
-                if stat.command.starts_with(s1) {
-                    rx1.recv().unwrap();
-                    thread_info.record();
-                    {
-                        let write_io = thread_info
-                            .metrics_total
-                            .write_ios
-                            .entry(tid)
-                            .or_insert(0.0);
-                        assert_eq!(*write_io as u64, page_size);
-                    }
-
-                    tx.send(()).unwrap();
-
-                    rx1.recv().unwrap();
-                    thread_info.record();
-                    {
-                        let write_io = thread_info
-                            .metrics_total
-                            .write_ios
-                            .entry(tid)
-                            .or_insert(0.0);
-                        assert_eq!(*write_io as u64, page_size * 2);
-                    }
-
-                    tx.send(()).unwrap();
-                    rx1.recv().unwrap();
-                    return;
+            if let Ok(stat) = thread::full_thread_stat(pid, tid)
+                && stat.command.starts_with(s1)
+            {
+                rx1.recv().unwrap();
+                thread_info.record();
+                {
+                    let write_io = thread_info
+                        .metrics_total
+                        .write_ios
+                        .entry(tid)
+                        .or_insert(0.0);
+                    assert_eq!(*write_io as u64, page_size);
                 }
+
+                tx.send(()).unwrap();
+
+                rx1.recv().unwrap();
+                thread_info.record();
+                {
+                    let write_io = thread_info
+                        .metrics_total
+                        .write_ios
+                        .entry(tid)
+                        .or_insert(0.0);
+                    assert_eq!(*write_io as u64, page_size * 2);
+                }
+
+                tx.send(()).unwrap();
+                rx1.recv().unwrap();
+                return;
             }
         }
         panic!();
@@ -651,21 +653,21 @@ mod tests {
         let pid = thread::process_id();
         let tids: Vec<_> = thread::thread_ids(pid).unwrap();
         for tid in tids {
-            if let Ok(stat) = thread::full_thread_stat(pid, tid) {
-                if stat.command.starts_with(tn) {
-                    rx.recv().unwrap();
-                    thread_info.record();
+            if let Ok(stat) = thread::full_thread_stat(pid, tid)
+                && stat.command.starts_with(tn)
+            {
+                rx.recv().unwrap();
+                thread_info.record();
 
-                    let mut cpu_usages = thread_info.get_cpu_usages();
-                    let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
-                    assert!(*cpu_usage < 110); // Consider the error of statistics
-                    if *cpu_usage < 50 {
-                        panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
-                    }
-
-                    tx.send(()).unwrap();
-                    return;
+                let mut cpu_usages = thread_info.get_cpu_usages();
+                let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
+                assert!(*cpu_usage < 110); // Consider the error of statistics
+                if *cpu_usage < 50 {
+                    panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
                 }
+
+                tx.send(()).unwrap();
+                return;
             }
         }
         panic!();
@@ -704,7 +706,7 @@ mod tests {
 
         let (raw_name, _) = get_thread_name("(@#)").unwrap();
         assert_eq!(sanitize_thread_name(1, raw_name), "1");
-        assert!(get_thread_name("invalid_stat").is_err());
+        get_thread_name("invalid_stat").unwrap_err();
     }
 
     #[test]

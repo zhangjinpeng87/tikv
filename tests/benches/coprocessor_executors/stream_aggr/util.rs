@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use criterion::{black_box, measurement::Measurement};
 use tidb_query_datatype::expr::EvalConfig;
-use tidb_query_executors::{interface::BatchExecutor, BatchStreamAggregationExecutor};
+use tidb_query_executors::{BatchStreamAggregationExecutor, interface::BatchExecutor};
 use tikv::storage::Statistics;
 use tipb::Expr;
 
-use crate::util::{bencher::Bencher, FixtureBuilder};
+use crate::util::{FixtureBuilder, bencher::Bencher};
 
 pub trait StreamAggrBencher<M>
 where
@@ -37,8 +37,8 @@ where
     }
 }
 
-/// A bencher that will use batch stream aggregation executor to bench the giving aggregate
-/// expression.
+/// A bencher that will use batch stream aggregation executor to bench the
+/// giving aggregate expression.
 pub struct BatchBencher;
 
 impl<M> StreamAggrBencher<M> for BatchBencher

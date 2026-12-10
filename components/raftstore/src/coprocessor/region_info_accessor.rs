@@ -6,47 +6,78 @@ use std::{
         Bound::{Excluded, Unbounded},
     },
     fmt::{Display, Formatter, Result as FmtResult},
-    sync::{mpsc, Mutex},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, RwLock, mpsc},
     time::Duration,
 };
 
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use engine_traits::KvEngine;
+use itertools::Itertools;
 use kvproto::metapb::Region;
+use pd_client::RegionStat;
 use raft::StateRole;
 use tikv_util::{
-    box_err, debug, info, warn,
+    box_err, debug, info,
+    thread_name_prefix::REGION_COLLECTOR_WORKER_THREAD,
+    warn,
     worker::{Builder as WorkerBuilder, Runnable, RunnableWithTimer, Scheduler, Worker},
 };
 
 use super::{
-    metrics::*, BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost,
-    ObserverContext, RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver,
+    BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost, ObserverContext,
+    RegionChangeEvent, RegionChangeObserver, RegionHeartbeatObserver, Result, RoleChange,
+    RoleObserver, dispatcher::BoxRegionHeartbeatObserver, metrics::*,
 };
 
-/// `RegionInfoAccessor` is used to collect all regions' information on this TiKV into a collection
-/// so that other parts of TiKV can get region information from it. It registers a observer to
-/// raftstore, which is named `RegionEventListener`. When the events that we are interested in
-/// happen (such as creating and deleting regions), `RegionEventListener` simply sends the events
-/// through a channel.
-/// In the mean time, `RegionCollector` keeps fetching messages from the channel, and mutates
-/// the collection according to the messages. When an accessor method of `RegionInfoAccessor` is
-/// called, it also simply sends a message to `RegionCollector`, and the result will be sent
-/// back through as soon as it's finished.
-/// In fact, the channel mentioned above is actually a `util::worker::Worker`.
-///
-/// **Caution**: Note that the information in `RegionInfoAccessor` is not perfectly precise. Some
-/// regions may be temporarily absent while merging or splitting is in progress. Also,
-/// `RegionInfoAccessor`'s information may slightly lag the actual regions on the TiKV.
+// TODO(SpadeA): this 100 may be adjusted by observing more workloads.
+const ITERATED_COUNT_FILTER_FACTOR: usize = 100;
 
+/// `RegionInfoAccessor` is used to collect all regions' information on this
+/// TiKV into a collection so that other parts of TiKV can get region
+/// information from it. It registers a observer to raftstore, which is named
+/// `RegionEventListener`. When the events that we are interested in happen
+/// (such as creating and deleting regions), `RegionEventListener` simply
+/// sends the events through a channel.
+/// In the mean time, `RegionCollector` keeps fetching messages from the
+/// channel, and mutates the collection according to the messages. When an
+/// accessor method of `RegionInfoAccessor` is called, it also simply sends a
+/// message to `RegionCollector`, and the result will be sent back through as
+/// soon as it's finished. In fact, the channel mentioned above is actually a
+/// `util::worker::Worker`.
+///
+/// **Caution**: Note that the information in `RegionInfoAccessor` is not
+/// perfectly precise. Some regions may be temporarily absent while merging or
+/// splitting is in progress. Also, `RegionInfoAccessor`'s information may
+/// slightly lag the actual regions on the TiKV.
+///
 /// `RaftStoreEvent` Represents events dispatched from raftstore coprocessor.
 #[derive(Debug)]
 pub enum RaftStoreEvent {
-    CreateRegion { region: Region, role: StateRole },
-    UpdateRegion { region: Region, role: StateRole },
-    DestroyRegion { region: Region },
-    RoleChange { region: Region, role: StateRole },
-    UpdateRegionBuckets { region: Region, buckets: usize },
+    CreateRegion {
+        region: Region,
+        role: StateRole,
+    },
+    UpdateRegion {
+        region: Region,
+        role: StateRole,
+    },
+    DestroyRegion {
+        region: Region,
+    },
+    RoleChange {
+        region: Region,
+        role: StateRole,
+        initialized: bool,
+    },
+    UpdateRegionBuckets {
+        region: Region,
+        buckets: usize,
+    },
+    UpdateRegionActivity {
+        region: Region,
+        activity: RegionActivity,
+    },
 }
 
 impl RaftStoreEvent {
@@ -56,6 +87,7 @@ impl RaftStoreEvent {
             | RaftStoreEvent::UpdateRegion { region, .. }
             | RaftStoreEvent::DestroyRegion { region, .. }
             | RaftStoreEvent::UpdateRegionBuckets { region, .. }
+            | RaftStoreEvent::UpdateRegionActivity { region, .. }
             | RaftStoreEvent::RoleChange { region, .. } => region,
         }
     }
@@ -78,12 +110,23 @@ impl RegionInfo {
     }
 }
 
+/// Region activity data. Used by in-memory cache.
+#[derive(Clone, Debug)]
+pub struct RegionActivity {
+    pub region_stat: RegionStat,
+    // TODO: add region's MVCC version/tombstone count to measure effectiveness of the in-memory
+    // cache for that region's data. This information could be collected from rocksdb, see:
+    // collection_regions_to_compact.
+}
+
 type RegionsMap = HashMap<u64, RegionInfo>;
 type RegionRangesMap = BTreeMap<RangeKey, u64>;
+type RegionActivityMap = HashMap<u64, RegionActivity>;
 
-// RangeKey is a wrapper used to unify the comparsion between region start key
-// and region end key. Region end key is special as empty stands for the infinite,
-// so we need to take special care for cases where the end key is empty.
+// RangeKey is a wrapper used to unify the comparison between region start key
+// and region end key. Region end key is special as empty stands for the
+// infinite, so we need to take special care for cases where the end key is
+// empty.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RangeKey {
     Finite(Vec<u8>),
@@ -107,8 +150,8 @@ impl RangeKey {
 pub type Callback<T> = Box<dyn FnOnce(T) + Send>;
 pub type SeekRegionCallback = Box<dyn FnOnce(&mut dyn Iterator<Item = &RegionInfo>) + Send>;
 
-/// `RegionInfoAccessor` has its own thread. Queries and updates are done by sending commands to the
-/// thread.
+/// `RegionInfoAccessor` has its own thread. Queries and updates are done by
+/// sending commands to the thread.
 pub enum RegionInfoQuery {
     RaftStoreEvent(RaftStoreEvent),
     SeekRegion {
@@ -123,6 +166,14 @@ pub enum RegionInfoQuery {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         callback: Callback<Vec<Region>>,
+    },
+    GetTopRegions {
+        count: usize,
+        callback: Callback<TopRegions>,
+    },
+    GetRegionsStat {
+        region_ids: Vec<u64>,
+        callback: Callback<Vec<(Region, RegionStat)>>,
     },
     /// Gets all contents from the collection. Only used for testing.
     DebugDump(mpsc::Sender<(RegionsMap, RegionRangesMap)>),
@@ -146,16 +197,23 @@ impl Display for RegionInfoQuery {
                 &log_wrappers::Value::key(start_key),
                 &log_wrappers::Value::key(end_key)
             ),
+            RegionInfoQuery::GetTopRegions { count, .. } => {
+                write!(f, "GetTopRegions(count: {})", count)
+            }
+            RegionInfoQuery::GetRegionsStat { region_ids, .. } => {
+                write!(f, "GetRegionsActivity(region_ids: {:?})", region_ids)
+            }
             RegionInfoQuery::DebugDump(_) => write!(f, "DebugDump"),
         }
     }
 }
 
-/// `RegionEventListener` implements observer traits. It simply send the events that we are interested in
-/// through the `scheduler`.
+/// `RegionEventListener` implements observer traits. It simply send the events
+/// that we are interested in through the `scheduler`.
 #[derive(Clone)]
 struct RegionEventListener {
     scheduler: Scheduler<RegionInfoQuery>,
+    region_stats_manager_enabled_cb: RegionStatsManagerEnabledCb,
 }
 
 impl Coprocessor for RegionEventListener {}
@@ -176,9 +234,9 @@ impl RegionChangeObserver for RegionEventListener {
                 RaftStoreEvent::UpdateRegionBuckets { region, buckets }
             }
         };
-        self.scheduler
-            .schedule(RegionInfoQuery::RaftStoreEvent(event))
-            .unwrap();
+        let _ = self
+            .scheduler
+            .schedule(RegionInfoQuery::RaftStoreEvent(event));
     }
 }
 
@@ -186,10 +244,33 @@ impl RoleObserver for RegionEventListener {
     fn on_role_change(&self, context: &mut ObserverContext<'_>, role_change: &RoleChange) {
         let region = context.region().clone();
         let role = role_change.state;
-        let event = RaftStoreEvent::RoleChange { region, role };
-        self.scheduler
-            .schedule(RegionInfoQuery::RaftStoreEvent(event))
-            .unwrap();
+        let event = RaftStoreEvent::RoleChange {
+            region,
+            role,
+            initialized: role_change.initialized,
+        };
+        let _ = self
+            .scheduler
+            .schedule(RegionInfoQuery::RaftStoreEvent(event));
+    }
+}
+
+impl RegionHeartbeatObserver for RegionEventListener {
+    fn on_region_heartbeat(&self, context: &mut ObserverContext<'_>, region_stat: &RegionStat) {
+        if !(self.region_stats_manager_enabled_cb)() {
+            // Region stats manager is disabled, return early.
+            return;
+        }
+        let region = context.region().clone();
+        let region_stat = region_stat.clone();
+        let event = RaftStoreEvent::UpdateRegionActivity {
+            region,
+            activity: RegionActivity { region_stat },
+        };
+
+        let _ = self
+            .scheduler
+            .schedule(RegionInfoQuery::RaftStoreEvent(event));
     }
 }
 
@@ -197,30 +278,51 @@ impl RoleObserver for RegionEventListener {
 fn register_region_event_listener(
     host: &mut CoprocessorHost<impl KvEngine>,
     scheduler: Scheduler<RegionInfoQuery>,
+    region_stats_manager_enabled_cb: RegionStatsManagerEnabledCb,
 ) {
-    let listener = RegionEventListener { scheduler };
+    let listener = RegionEventListener {
+        scheduler,
+        region_stats_manager_enabled_cb,
+    };
 
     host.registry
         .register_role_observer(1, BoxRoleObserver::new(listener.clone()));
     host.registry
-        .register_region_change_observer(1, BoxRegionChangeObserver::new(listener));
+        .register_region_change_observer(1, BoxRegionChangeObserver::new(listener.clone()));
+
+    host.registry
+        .register_region_heartbeat_observer(1, BoxRegionHeartbeatObserver::new(listener))
 }
 
-/// `RegionCollector` is the place where we hold all region information we collected, and the
-/// underlying runner of `RegionInfoAccessor`. It listens on events sent by the `RegionEventListener` and
-/// keeps information of all regions. Role of each region are also tracked.
+/// `RegionCollector` is the place where we hold all region information we
+/// collected, and the underlying runner of `RegionInfoAccessor`. It listens on
+/// events sent by the `RegionEventListener` and keeps information of all
+/// regions. Role of each region are also tracked.
 pub struct RegionCollector {
     // HashMap: region_id -> (Region, State)
     regions: RegionsMap,
     // BTreeMap: data_end_key -> region_id
     region_ranges: RegionRangesMap,
+    // HashMap: region_id -> RegionActivity
+    // TODO: add BinaryHeap to keep track of top N regions. Wrap the HashMap and BinaryHeap
+    // together in a struct exposing add, delete, and get_top_regions methods.
+    region_activity: RegionActivityMap,
+    region_leaders: Arc<RwLock<HashSet<u64>>>,
+    // It is calculated as '(next + prev) / processed_keys'
+    mvcc_amplification_threshold: Box<dyn Fn() -> usize + Send>,
 }
 
 impl RegionCollector {
-    pub fn new() -> Self {
+    pub fn new(
+        region_leaders: Arc<RwLock<HashSet<u64>>>,
+        mvcc_amplification_threshold: Box<dyn Fn() -> usize + Send>,
+    ) -> Self {
         Self {
+            region_leaders,
             regions: HashMap::default(),
+            region_activity: HashMap::default(),
             region_ranges: BTreeMap::default(),
+            mvcc_amplification_threshold,
         }
     }
 
@@ -277,9 +379,10 @@ impl RegionCollector {
     }
 
     fn handle_create_region(&mut self, region: Region, role: StateRole) {
-        // During tests, we found that the `Create` event may arrive multiple times. And when we
-        // receive an `Update` message, the region may have been deleted for some reason. So we
-        // handle it according to whether the region exists in the collection.
+        // During tests, we found that the `Create` event may arrive multiple times. And
+        // when we receive an `Update` message, the region may have been deleted for
+        // some reason. So we handle it according to whether the region exists in the
+        // collection.
         if self.regions.contains_key(&region.get_id()) {
             info!(
                 "trying to create region but it already exists, try to update it";
@@ -289,6 +392,12 @@ impl RegionCollector {
         } else {
             self.create_region(region, role);
         }
+    }
+
+    fn handle_update_region_activity(&mut self, region_id: u64, region_activity: &RegionActivity) {
+        _ = self
+            .region_activity
+            .insert(region_id, region_activity.clone())
     }
 
     fn handle_update_region(&mut self, region: Region, role: StateRole) {
@@ -323,18 +432,30 @@ impl RegionCollector {
 
             let removed_id = self.region_ranges.remove(&end_key).unwrap();
             assert_eq!(removed_id, region.get_id());
+            // Remove any activity associated with this id.
+            self.region_activity.remove(&removed_id);
         } else {
-            // It's possible that the region is already removed because it's end_key is used by
-            // another newer region.
+            // It's possible that the region is already removed because it's end_key is used
+            // by another newer region.
             debug!(
                 "destroying region but it doesn't exist";
                 "region_id" => region.get_id(),
             )
         }
+        self.region_leaders
+            .write()
+            .unwrap()
+            .remove(&region.get_id());
     }
 
     fn handle_role_change(&mut self, region: Region, new_role: StateRole) {
         let region_id = region.get_id();
+
+        if new_role == StateRole::Leader {
+            self.region_leaders.write().unwrap().insert(region_id);
+        } else {
+            self.region_leaders.write().unwrap().remove(&region_id);
+        }
 
         if let Some(r) = self.regions.get_mut(&region_id) {
             r.role = new_role;
@@ -348,29 +469,33 @@ impl RegionCollector {
         self.create_region(region, new_role);
     }
 
-    /// Determines whether `region_to_check`'s epoch is stale compared to `current`'s epoch
+    /// Determines whether `region_to_check`'s epoch is stale compared to
+    /// `current`'s epoch
     #[inline]
     fn is_region_epoch_stale(&self, region_to_check: &Region, current: &Region) -> bool {
         let epoch = region_to_check.get_region_epoch();
         let current_epoch = current.get_region_epoch();
 
         // Only compare conf_ver when they have the same version.
-        // When a region A merges region B, region B may have a greater conf_ver. Then, the new
-        // merged region meta has larger version but smaller conf_ver than the original B's. In this
-        // case, the incoming region meta has a smaller conf_ver but is not stale.
+        // When a region A merges region B, region B may have a greater conf_ver. Then,
+        // the new merged region meta has larger version but smaller conf_ver than the
+        // original B's. In this case, the incoming region meta has a smaller conf_ver
+        // but is not stale.
         epoch.get_version() < current_epoch.get_version()
             || (epoch.get_version() == current_epoch.get_version()
                 && epoch.get_conf_ver() < current_epoch.get_conf_ver())
     }
 
-    /// For all regions whose range overlaps with the given `region` or region_id is the same as
-    /// `region`'s, checks whether the given `region`'s epoch is not older than theirs.
+    /// For all regions whose range overlaps with the given `region` or
+    /// region_id is the same as `region`'s, checks whether the given
+    /// `region`'s epoch is not older than theirs.
     ///
-    /// Returns false if the given `region` is stale, which means, at least one region above has
-    /// newer epoch.
-    /// If the given `region` is not stale, all other regions in the collection that overlaps with
-    /// the given `region` must be stale. Returns true in this case, and if `clear_regions_in_range`
-    /// is true, those out-of-date regions will be removed from the collection.
+    /// Returns false if the given `region` is stale, which means, at least one
+    /// region above has newer epoch.
+    /// If the given `region` is not stale, all other regions in the collection
+    /// that overlaps with the given `region` must be stale. Returns true in
+    /// this case, and if `clear_regions_in_range` is true, those out-of-date
+    /// regions will be removed from the collection.
     fn check_region_range(&mut self, region: &Region, clear_regions_in_range: bool) -> bool {
         if let Some(region_with_same_id) = self.regions.get(&region.get_id()) {
             if self.is_region_epoch_stale(region, &region_with_same_id.region) {
@@ -402,7 +527,10 @@ impl RegionCollector {
             // They are impossible to equal, or they cannot overlap.
             assert_ne!(
                 region.get_region_epoch().get_version(),
-                current_region.get_region_epoch().get_version()
+                current_region.get_region_epoch().get_version(),
+                "{:?} vs {:?}",
+                region,
+                current_region,
             );
             // Remove it since it's a out-of-date region info.
             if clear_regions_in_range {
@@ -453,20 +581,169 @@ impl RegionCollector {
         callback(regions);
     }
 
+    /// Used by the in-memory engine (if enabled.)
+    /// If `count` is 0, return all the regions.
+    ///
+    /// Otherwise, return the top `count` regions for which this node is the
+    /// leader from `self.region_activity`. Top regions are determined by
+    /// comparing `next + prev` in each region's most recent
+    /// region stat.
+    ///
+    /// Note: this function is `O(N log(N))` with respect to size of
+    /// region_activity. This is acceptable, as region_activity is populated
+    /// by heartbeats for this node's region, so N cannot be greater than
+    /// approximately `300_000``.
+    pub fn handle_get_top_regions(&self, count: usize, callback: Callback<TopRegions>) {
+        let compare_fn = |a: &RegionActivity, b: &RegionActivity| {
+            let a = a.region_stat.cop_detail.iterated_count();
+            let b = b.region_stat.cop_detail.iterated_count();
+            b.cmp(&a)
+        };
+
+        // Only used to log.
+        let mut max_qps = 0;
+        let mut top_regions = self
+            .region_activity
+            .iter()
+            .filter_map(|(id, ac)| {
+                max_qps = u64::max(ac.region_stat.query_stats.coprocessor, max_qps);
+                self.regions
+                    .get(id)
+                    .filter(|ri| {
+                        ri.role == StateRole::Leader
+                            && ac.region_stat.cop_detail.iterated_count() != 0
+                            && !ri.region.is_in_flashback
+                    })
+                    .map(|ri| (ri, ac))
+            })
+            .sorted_by(|(_, activity_0), (_, activity_1)| compare_fn(activity_0, activity_1))
+            .take(count)
+            .map(|(ri, ac)| (ri.region.clone(), ac.region_stat.clone()))
+            .collect::<Vec<_>>();
+
+        // TODO(SpadeA): remove it when auto load/evict is stable
+        // Limit the number of regions to log, to avoid log flooding.
+        let log_count_limit = 20;
+        {
+            let debug: Vec<_> = top_regions
+                .iter()
+                .take(log_count_limit)
+                .map(|(r, s)| {
+                    format!(
+                        "region_id={}, read_keys={}, cop={}, cop_detail={:?}, mvcc_amplification={}",
+                        r.get_id(),
+                        s.read_keys,
+                        s.query_stats.coprocessor,
+                        s.cop_detail,
+                        s.cop_detail.mvcc_amplification(),
+                    )
+                })
+                .collect_vec();
+
+            info!(
+                "ime get top k regions before filter";
+                "count" => count,
+                "max_qps" => max_qps,
+                "regions" => ?debug,
+            );
+        }
+
+        // Get the average iterated count of the first top 10 regions and use the
+        // 1/ITERATED_COUNT_FILTER_FACTOR of it to filter regions with less read
+        // flows
+        let top_regions_iterated_count: Vec<_> = top_regions
+            .iter()
+            .map(|(_, r)| r.cop_detail.iterated_count())
+            .take(10)
+            .collect();
+        let iterated_count_to_filter: usize = if !top_regions_iterated_count.is_empty() {
+            top_regions_iterated_count.iter().sum::<usize>()
+                / top_regions_iterated_count.len()
+                / ITERATED_COUNT_FILTER_FACTOR
+        } else {
+            0
+        };
+        top_regions.retain(|(_, s)| {
+            s.cop_detail.iterated_count() >= iterated_count_to_filter
+                // plus processed_keys by 1 to make it not 0
+                && s.cop_detail.mvcc_amplification()
+                    >= (self.mvcc_amplification_threshold)() as f64
+        });
+
+        // TODO(SpadeA): remove it when auto load/evict is stable
+        {
+            let debug: Vec<_> = top_regions
+                .iter()
+                .take(log_count_limit)
+                .map(|(r, s)| {
+                    format!(
+                        "region_id={}, read_keys={}, cop={}, cop_detail={:?}, mvcc_amplification={}",
+                        r.get_id(),
+                        s.read_keys,
+                        s.query_stats.coprocessor,
+                        s.cop_detail,
+                        s.cop_detail.mvcc_amplification(),
+                    )
+                })
+                .collect_vec();
+
+            info!(
+                "ime get top k regions after filter";
+                "count" => count,
+                "read_count" => debug.len(),
+                "max_qps" => max_qps,
+                "regions" => ?debug,
+            );
+        }
+
+        callback(
+            top_regions
+                .into_iter()
+                .map(|(r, stat)| (r, stat.clone()))
+                .collect_vec(),
+        )
+    }
+
+    fn handle_get_regions_stat(
+        &self,
+        region_ids: Vec<u64>,
+        callback: Callback<Vec<(Region, RegionStat)>>,
+    ) {
+        callback(
+            region_ids
+                .into_iter()
+                .filter_map(|id| {
+                    self.region_activity.get(&id).map(|r| {
+                        (
+                            self.regions.get(&id).unwrap().region.clone(),
+                            r.region_stat.clone(),
+                        )
+                    })
+                })
+                .collect_vec(),
+        )
+    }
+
     fn handle_raftstore_event(&mut self, event: RaftStoreEvent) {
         {
             let region = event.get_region();
             if region.get_region_epoch().get_version() == 0 {
                 // Ignore messages with version 0.
-                // In raftstore `Peer::replicate`, the region meta's fields are all initialized with
-                // default value except region_id. So if there is more than one region replicating
-                // when the TiKV just starts, the assertion "Any two region with different ids and
-                // overlapping ranges must have different version" fails.
+                // In raftstore `Peer::replicate`, the region meta's fields are all initialized
+                // with default value except region_id. So if there is more than one region
+                // replicating when the TiKV just starts, the assertion "Any two region with
+                // different ids and overlapping ranges must have different version" fails.
                 //
                 // Since 0 is actually an invalid value of version, we can simply ignore the
-                // messages with version 0. The region will be created later when the region's epoch
-                // is properly set and an Update message was sent.
+                // messages with version 0. The region will be created later when the region's
+                // epoch is properly set and an Update message was sent.
                 return;
+            }
+            if let RaftStoreEvent::RoleChange { initialized, .. } = &event {
+                if !initialized {
+                    // Ignore uninitialized peers.
+                    return;
+                }
             }
             if !self.check_region_range(region, true) {
                 debug!(
@@ -487,19 +764,16 @@ impl RegionCollector {
             RaftStoreEvent::DestroyRegion { region } => {
                 self.handle_destroy_region(region);
             }
-            RaftStoreEvent::RoleChange { region, role } => {
+            RaftStoreEvent::RoleChange { region, role, .. } => {
                 self.handle_role_change(region, role);
             }
             RaftStoreEvent::UpdateRegionBuckets { region, buckets } => {
                 self.handle_update_region_buckets(region, buckets);
             }
+            RaftStoreEvent::UpdateRegionActivity { region, activity } => {
+                self.handle_update_region_activity(region.get_id(), &activity)
+            }
         }
-    }
-}
-
-impl Default for RegionCollector {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -526,6 +800,15 @@ impl Runnable for RegionCollector {
                 callback,
             } => {
                 self.handle_get_regions_in_range(start_key, end_key, callback);
+            }
+            RegionInfoQuery::GetTopRegions { count, callback } => {
+                self.handle_get_top_regions(count, callback);
+            }
+            RegionInfoQuery::GetRegionsStat {
+                region_ids,
+                callback,
+            } => {
+                self.handle_get_regions_stat(region_ids, callback);
             }
             RegionInfoQuery::DebugDump(tx) => {
                 tx.send((self.regions.clone(), self.region_ranges.clone()))
@@ -564,7 +847,10 @@ impl RunnableWithTimer for RegionCollector {
     }
 }
 
-/// `RegionInfoAccessor` keeps all region information separately from raftstore itself.
+pub type RegionStatsManagerEnabledCb = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// `RegionInfoAccessor` keeps all region information separately from raftstore
+/// itself.
 #[derive(Clone)]
 pub struct RegionInfoAccessor {
     // We use a dedicated worker for region info accessor. If we later want to share a worker with
@@ -574,18 +860,41 @@ pub struct RegionInfoAccessor {
     // https://github.com/tikv/tikv/issues/9044
     worker: Worker,
     scheduler: Scheduler<RegionInfoQuery>,
+
+    /// Region leader ids set on the store.
+    ///
+    /// Others can access this info directly, such as RaftKV.
+    region_leaders: Arc<RwLock<HashSet<u64>>>,
 }
 
 impl RegionInfoAccessor {
     /// Creates a new `RegionInfoAccessor` and register to `host`.
-    /// `RegionInfoAccessor` doesn't need, and should not be created more than once. If it's needed
-    /// in different places, just clone it, and their contents are shared.
-    pub fn new(host: &mut CoprocessorHost<impl KvEngine>) -> Self {
-        let worker = WorkerBuilder::new("region-collector-worker").create();
-        let scheduler = worker.start_with_timer("region-collector-worker", RegionCollector::new());
-        register_region_event_listener(host, scheduler.clone());
+    /// `RegionInfoAccessor` doesn't need, and should not be created more than
+    /// once. If it's needed in different places, just clone it, and their
+    /// contents are shared.
+    pub fn new(
+        host: &mut CoprocessorHost<impl KvEngine>,
+        region_stats_manager_enabled_cb: RegionStatsManagerEnabledCb,
+        mvcc_amplification_threshold: Box<dyn Fn() -> usize + Send>,
+    ) -> Self {
+        let region_leaders = Arc::new(RwLock::new(HashSet::default()));
+        let worker = WorkerBuilder::new(REGION_COLLECTOR_WORKER_THREAD).create();
+        let scheduler = worker.start_with_timer(
+            REGION_COLLECTOR_WORKER_THREAD,
+            RegionCollector::new(region_leaders.clone(), mvcc_amplification_threshold),
+        );
+        register_region_event_listener(host, scheduler.clone(), region_stats_manager_enabled_cb);
 
-        Self { worker, scheduler }
+        Self {
+            worker,
+            scheduler,
+            region_leaders,
+        }
+    }
+
+    /// Get a set of region leader ids.
+    pub fn region_leaders(&self) -> Arc<RwLock<HashSet<u64>>> {
+        self.region_leaders.clone()
     }
 
     /// Stops the `RegionInfoAccessor`. It should be stopped after raftstore.
@@ -602,24 +911,44 @@ impl RegionInfoAccessor {
             .unwrap();
         rx.recv().unwrap()
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn scheduler(&self) -> &Scheduler<RegionInfoQuery> {
+        &self.scheduler
+    }
 }
 
+/// Top regions result: region and its approximate size.
+pub type TopRegions = Vec<(Region, RegionStat)>;
+
 pub trait RegionInfoProvider: Send + Sync {
-    /// Get a iterator of regions that contains `from` or have keys larger than `from`, and invoke
-    /// the callback to process the result.
+    /// Get a iterator of regions that contains `from` or have keys larger than
+    /// `from`, and invoke the callback to process the result.
     fn seek_region(&self, _from: &[u8], _callback: SeekRegionCallback) -> Result<()> {
         unimplemented!()
     }
 
     fn find_region_by_id(
         &self,
-        _reigon_id: u64,
+        _region_id: u64,
         _callback: Callback<Option<RegionInfo>>,
     ) -> Result<()> {
         unimplemented!()
     }
 
+    fn find_region_by_key(&self, _key: &[u8]) -> Result<Region> {
+        unimplemented!()
+    }
+
     fn get_regions_in_range(&self, _start_key: &[u8], _end_key: &[u8]) -> Result<Vec<Region>> {
+        unimplemented!()
+    }
+
+    fn get_top_regions(&self, _count: NonZeroUsize) -> Result<TopRegions> {
+        unimplemented!()
+    }
+
+    fn get_regions_stat(&self, _: Vec<u64>) -> Result<Vec<(Region, RegionStat)>> {
         unimplemented!()
     }
 }
@@ -649,6 +978,28 @@ impl RegionInfoProvider for RegionInfoAccessor {
             .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
     }
 
+    fn find_region_by_key(&self, key: &[u8]) -> Result<Region> {
+        let key_in_vec = key.to_vec();
+        let (tx, rx) = mpsc::channel();
+        self.seek_region(
+            key,
+            Box::new(move |iter| {
+                if let Some(info) = iter.next() {
+                    if info.region.get_start_key() <= key_in_vec.as_slice() {
+                        if let Err(e) = tx.send(info.region.clone()) {
+                            warn!("failed to send find_region_by_key result: {:?}", e);
+                        }
+                    }
+                }
+            }),
+        )?;
+        rx.recv().map_err(|e| {
+            box_err!(
+                "failed to receive find_region_by_key result from region collector: {:?}",
+                e
+            )
+        })
+    }
     fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
         let (tx, rx) = mpsc::channel();
         let msg = RegionInfoQuery::GetRegionsInRange {
@@ -672,32 +1023,172 @@ impl RegionInfoProvider for RegionInfoAccessor {
                 })
             })
     }
+    fn get_top_regions(&self, count: NonZeroUsize) -> Result<TopRegions> {
+        let (tx, rx) = mpsc::channel();
+        let msg = RegionInfoQuery::GetTopRegions {
+            count: usize::from(count),
+            callback: Box::new(move |regions| {
+                if let Err(e) = tx.send(regions) {
+                    warn!("failed to send get_top_regions result: {:?}", e);
+                }
+            }),
+        };
+        self.scheduler
+            .schedule(msg)
+            .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
+            .and_then(|_| {
+                rx.recv().map_err(|e| {
+                    box_err!(
+                        "failed to receive get_top_regions result from region_collector: {:?}",
+                        e
+                    )
+                })
+            })
+    }
+
+    fn get_regions_stat(&self, region_ids: Vec<u64>) -> Result<Vec<(Region, RegionStat)>> {
+        let (tx, rx) = mpsc::channel();
+        let msg = RegionInfoQuery::GetRegionsStat {
+            region_ids,
+            callback: Box::new(move |regions_activity| {
+                if let Err(e) = tx.send(regions_activity) {
+                    warn!("failed to send get_regions_activity result: {:?}", e);
+                }
+            }),
+        };
+        self.scheduler
+            .schedule(msg)
+            .map_err(|e| box_err!("failed to send request to region collector: {:?}", e))
+            .and_then(|_| {
+                rx.recv().map_err(|e| {
+                    box_err!(
+                        "failed to receive get_regions_activity result from region_collector: {:?}",
+                        e
+                    )
+                })
+            })
+    }
 }
 
 // Use in tests only.
-pub struct MockRegionInfoProvider(Mutex<Vec<Region>>);
+// Note: The `StateRole` in RegionInfo here should not be used
+pub struct MockRegionInfoProvider(Mutex<Vec<RegionInfo>>);
 
 impl MockRegionInfoProvider {
     pub fn new(regions: Vec<Region>) -> Self {
-        MockRegionInfoProvider(Mutex::new(regions))
+        MockRegionInfoProvider(Mutex::new(
+            regions
+                .into_iter()
+                .map(|region| RegionInfo::new(region, StateRole::Leader))
+                .collect_vec(),
+        ))
+    }
+
+    pub fn set_role(&self, region_id: u64, role: StateRole) {
+        let mut region_infos = self.0.lock().unwrap();
+        if let Some(region_info) = region_infos
+            .iter_mut()
+            .find(|info| info.region.get_id() == region_id)
+        {
+            region_info.role = role;
+        }
     }
 }
 
 impl Clone for MockRegionInfoProvider {
     fn clone(&self) -> Self {
-        MockRegionInfoProvider::new(self.0.lock().unwrap().clone())
+        MockRegionInfoProvider::new(
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|region_info| region_info.region.clone())
+                .collect_vec(),
+        )
     }
 }
 
 impl RegionInfoProvider for MockRegionInfoProvider {
-    fn get_regions_in_range(&self, _start_key: &[u8], _end_key: &[u8]) -> Result<Vec<Region>> {
-        Ok(self.0.lock().unwrap().clone())
+    fn get_regions_in_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Region>> {
+        let mut regions = Vec::new();
+        let (tx, rx) = mpsc::channel();
+        let end_key = RangeKey::from_end_key(end_key.to_vec());
+
+        self.seek_region(
+            start_key,
+            Box::new(move |iter| {
+                for region_info in iter {
+                    if RangeKey::from_start_key(region_info.region.get_start_key().to_vec())
+                        > end_key
+                    {
+                        continue;
+                    }
+                    tx.send(region_info.region.clone()).unwrap();
+                }
+            }),
+        )?;
+
+        for region in rx {
+            regions.push(region);
+        }
+        Ok(regions)
+    }
+
+    fn seek_region(&self, from: &[u8], callback: SeekRegionCallback) -> Result<()> {
+        let region_infos = self.0.lock().unwrap();
+        let mut iter = region_infos.iter().filter(|&region_info| {
+            RangeKey::from_end_key(region_info.region.get_end_key().to_vec())
+                > RangeKey::from_start_key(from.to_vec())
+        });
+        callback(&mut iter);
+        Ok(())
+    }
+
+    fn find_region_by_key(&self, key: &[u8]) -> Result<Region> {
+        let region_infos = self.0.lock().unwrap();
+        let key = RangeKey::from_start_key(key.to_vec());
+        region_infos
+            .iter()
+            .find(|region_info| {
+                RangeKey::from_start_key(region_info.region.get_start_key().to_vec()) <= key
+                    && key < RangeKey::from_end_key(region_info.region.get_end_key().to_vec())
+            })
+            .map(|region_info| region_info.region.clone())
+            .ok_or(box_err!("Not found region containing {:?}", key))
+    }
+
+    fn get_top_regions(&self, _count: NonZeroUsize) -> Result<TopRegions> {
+        let mut regions = Vec::new();
+        let (tx, rx) = mpsc::channel();
+
+        self.seek_region(
+            b"",
+            Box::new(move |iter| {
+                for region_info in iter {
+                    tx.send((region_info.region.clone(), RegionStat::default()))
+                        .unwrap();
+                }
+            }),
+        )?;
+
+        for region in rx {
+            regions.push(region);
+        }
+        Ok(regions)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use kvproto::metapb::RegionEpoch;
+    use pd_client::RegionWriteCfCopDetail;
+    use txn_types::Key;
+
     use super::*;
+
+    fn new_region_collector() -> RegionCollector {
+        RegionCollector::new(Arc::new(RwLock::new(HashSet::default())), Box::new(|| 0))
+    }
 
     fn new_region(id: u64, start_key: &[u8], end_key: &[u8], version: u64) -> Region {
         let mut region = Region::default();
@@ -731,8 +1222,7 @@ mod tests {
         if is_regions_equal {
             for (expect_region, expect_role) in regions {
                 is_regions_equal = is_regions_equal
-                    && c.regions.get(&expect_region.get_id()).map_or(
-                        false,
+                    && c.regions.get(&expect_region.get_id()).is_some_and(
                         |RegionInfo { region, role, .. }| {
                             expect_region == region && expect_role == role
                         },
@@ -762,7 +1252,8 @@ mod tests {
         }
     }
 
-    /// Adds a set of regions to an empty collection and check if it's successfully loaded.
+    /// Adds a set of regions to an empty collection and check if it's
+    /// successfully loaded.
     fn must_load_regions(c: &mut RegionCollector, regions: &[Region]) {
         assert!(c.regions.is_empty());
         assert!(c.region_ranges.is_empty());
@@ -779,7 +1270,7 @@ mod tests {
     }
 
     fn must_create_region(c: &mut RegionCollector, region: &Region, role: StateRole) {
-        assert!(c.regions.get(&region.get_id()).is_none());
+        assert!(!c.regions.contains_key(&region.get_id()));
 
         c.handle_raftstore_event(RaftStoreEvent::CreateRegion {
             region: region.clone(),
@@ -819,14 +1310,15 @@ mod tests {
                 .get_version();
             assert!(region.get_region_epoch().get_version() < version);
         }
-        // If end_key is updated and the region_id corresponding to the `old_end_key` doesn't equals
-        // to `region_id`, it shouldn't be removed since it was used by another region.
+        // If end_key is updated and the region_id corresponding to the `old_end_key`
+        // doesn't equals to `region_id`, it shouldn't be removed since it was
+        // used by another region.
         if let Some(old_end_key) = old_end_key {
             if old_end_key.as_slice() != region.get_end_key() {
                 assert!(
                     c.region_ranges
                         .get(&RangeKey::from_end_key(old_end_key))
-                        .map_or(true, |id| *id != region.get_id())
+                        .is_none_or(|id| *id != region.get_id())
                 );
             }
         }
@@ -848,22 +1340,28 @@ mod tests {
 
         c.handle_raftstore_event(RaftStoreEvent::DestroyRegion { region });
 
-        assert!(c.regions.get(&id).is_none());
-        // If the region_id corresponding to the end_key doesn't equals to `id`, it shouldn't be
-        // removed since it was used by another region.
+        assert!(!c.regions.contains_key(&id));
+        // If the region_id corresponding to the end_key doesn't equals to `id`, it
+        // shouldn't be removed since it was used by another region.
         if let Some(end_key) = end_key {
             assert!(
                 c.region_ranges
                     .get(&RangeKey::from_end_key(end_key))
-                    .map_or(true, |r| *r != id)
+                    .is_none_or(|r| *r != id)
             );
         }
     }
 
-    fn must_change_role(c: &mut RegionCollector, region: &Region, role: StateRole) {
+    fn must_change_role(
+        c: &mut RegionCollector,
+        region: &Region,
+        role: StateRole,
+        initialized: bool,
+    ) {
         c.handle_raftstore_event(RaftStoreEvent::RoleChange {
             region: region.clone(),
             role,
+            initialized,
         });
 
         if let Some(r) = c.regions.get(&region.get_id()) {
@@ -896,7 +1394,7 @@ mod tests {
 
     #[test]
     fn test_ignore_invalid_version() {
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
 
         c.handle_raftstore_event(RaftStoreEvent::CreateRegion {
             region: new_region(1, b"k1", b"k3", 0),
@@ -909,6 +1407,12 @@ mod tests {
         c.handle_raftstore_event(RaftStoreEvent::RoleChange {
             region: new_region(1, b"k1", b"k2", 0),
             role: StateRole::Leader,
+            initialized: true,
+        });
+        c.handle_raftstore_event(RaftStoreEvent::RoleChange {
+            region: new_region(1, b"", b"", 3),
+            role: StateRole::Leader,
+            initialized: false,
         });
 
         check_collection(&c, &[]);
@@ -925,7 +1429,7 @@ mod tests {
             region_with_conf(6, b"k7", b"", 20, 10),
         ];
 
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         must_load_regions(&mut c, regions);
 
         assert!(c.check_region_range(&region_with_conf(1, b"", b"k1", 10, 10), false));
@@ -988,7 +1492,7 @@ mod tests {
             new_region(6, b"k7", b"", 1),
         ];
 
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         must_load_regions(&mut c, &init_regions);
         let mut regions: Vec<_> = init_regions
             .iter()
@@ -1019,7 +1523,7 @@ mod tests {
         check_collection(&c, &[]);
 
         // Test that the region with the same id will be kept in the collection
-        c = RegionCollector::new();
+        c = new_region_collector();
         must_load_regions(&mut c, &init_regions);
 
         c.check_region_range(&new_region(3, b"k1", b"k7", 2), true);
@@ -1038,7 +1542,7 @@ mod tests {
 
     #[test]
     fn test_basic_updating() {
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),
@@ -1070,9 +1574,15 @@ mod tests {
             &mut c,
             &new_region(1, b"k0", b"k1", 2),
             StateRole::Candidate,
+            true,
         );
         must_create_region(&mut c, &new_region(5, b"k99", b"", 2), StateRole::Follower);
-        must_change_role(&mut c, &new_region(2, b"k2", b"k8", 2), StateRole::Leader);
+        must_change_role(
+            &mut c,
+            &new_region(2, b"k2", b"k8", 2),
+            StateRole::Leader,
+            true,
+        );
         must_update_region(&mut c, &new_region(2, b"k3", b"k7", 3), StateRole::Leader);
         // test region buckets update
         must_update_region_buckets(&mut c, &new_region(2, b"k3", b"k7", 3), 4);
@@ -1100,12 +1610,13 @@ mod tests {
         );
     }
 
-    /// Simulates splitting a region into 3 regions, and the region with old id will be the
-    /// `derive_index`-th region of them. The events are triggered in order indicated by `seq`.
-    /// This is to ensure the collection is correct, no matter what the events' order to happen is.
+    /// Simulates splitting a region into 3 regions, and the region with old id
+    /// will be the `derive_index`-th region of them. The events are triggered
+    /// in order indicated by `seq`. This is to ensure the collection is
+    /// correct, no matter what the events' order to happen is.
     /// Values in `seq` and of `derive_index` start from 1.
     fn test_split_impl(derive_index: usize, seq: &[usize]) {
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),
@@ -1152,13 +1663,13 @@ mod tests {
 
         for index in indices {
             for order in orders {
-                test_split_impl(*index, *order);
+                test_split_impl(*index, order.as_slice());
             }
         }
     }
 
     fn test_merge_impl(to_left: bool, update_first: bool) {
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         let init_regions = &[
             region_with_conf(1, b"", b"k1", 1, 1),
             region_with_conf(2, b"k1", b"k2", 1, 100),
@@ -1202,7 +1713,7 @@ mod tests {
 
     #[test]
     fn test_extreme_cases() {
-        let mut c = RegionCollector::new();
+        let mut c = new_region_collector();
         let init_regions = &[
             new_region(1, b"", b"k1", 1),
             new_region(2, b"k1", b"k9", 1),
@@ -1210,15 +1721,21 @@ mod tests {
         ];
         must_load_regions(&mut c, init_regions);
 
-        // While splitting, region 4 created but region 2 still has an `update` event which haven't
-        // been handled.
+        // While splitting, region 4 created but region 2 still has an `update` event
+        // which haven't been handled.
         must_create_region(&mut c, &new_region(4, b"k5", b"k9", 2), StateRole::Follower);
         must_update_region(&mut c, &new_region(2, b"k1", b"k9", 1), StateRole::Follower);
-        must_change_role(&mut c, &new_region(2, b"k1", b"k9", 1), StateRole::Leader);
+        must_change_role(
+            &mut c,
+            &new_region(2, b"k1", b"k9", 1),
+            StateRole::Leader,
+            true,
+        );
         must_update_region(&mut c, &new_region(2, b"k1", b"k5", 2), StateRole::Leader);
-        // TODO: In fact, region 2's role should be follower. However because it's previous state was
-        // removed while creating updating region 4, it can't be successfully updated. Fortunately
-        // this case may hardly happen so it can be fixed later.
+        // TODO: In fact, region 2's role should be follower. However because it's
+        // previous state was removed while creating updating region 4, it can't be
+        // successfully updated. Fortunately this case may hardly happen so it can be
+        // fixed later.
         check_collection(
             &c,
             &[
@@ -1229,11 +1746,17 @@ mod tests {
             ],
         );
 
-        // While merging, region 2 expanded and covered region 4 (and their end key become the same)
-        // but region 4 still has an `update` event which haven't been handled.
+        // While merging, region 2 expanded and covered region 4 (and their end key
+        // become the same) but region 4 still has an `update` event which haven't been
+        // handled.
         must_update_region(&mut c, &new_region(2, b"k1", b"k9", 3), StateRole::Leader);
         must_update_region(&mut c, &new_region(4, b"k5", b"k9", 2), StateRole::Follower);
-        must_change_role(&mut c, &new_region(4, b"k5", b"k9", 2), StateRole::Leader);
+        must_change_role(
+            &mut c,
+            &new_region(4, b"k5", b"k9", 2),
+            StateRole::Leader,
+            true,
+        );
         must_destroy_region(&mut c, new_region(4, b"k5", b"k9", 2));
         check_collection(
             &c,
@@ -1243,5 +1766,161 @@ mod tests {
                 (new_region(3, b"k9", b"", 1), StateRole::Follower),
             ],
         );
+    }
+
+    #[test]
+    fn test_mock_region_info_provider() {
+        fn init_region(start_key: &[u8], end_key: &[u8], region_id: u64) -> Region {
+            let start_key = Key::from_encoded(start_key.to_vec());
+            let end_key = Key::from_encoded(end_key.to_vec());
+            let mut region = Region::default();
+            region.set_start_key(start_key.as_encoded().clone());
+            region.set_end_key(end_key.as_encoded().clone());
+            region.id = region_id;
+            region
+        }
+
+        let regions = vec![
+            init_region(b"k01", b"k03", 1),
+            init_region(b"k05", b"k10", 2),
+            init_region(b"k10", b"k15", 3),
+        ];
+
+        let provider = MockRegionInfoProvider::new(regions);
+
+        // Test ranges covering all regions
+        let regions = provider.get_regions_in_range(b"k01", b"k15").unwrap();
+        assert!(regions.len() == 3);
+        assert!(regions[0].id == 1);
+        assert!(regions[1].id == 2);
+        assert!(regions[2].id == 3);
+
+        // Test ranges covering partial regions
+        let regions = provider.get_regions_in_range(b"k04", b"k10").unwrap();
+        assert!(regions.len() == 2);
+        assert!(regions[0].id == 2);
+        assert!(regions[1].id == 3);
+
+        // Test seek for all regions
+        provider
+            .seek_region(
+                b"k02",
+                Box::new(|iter| {
+                    assert!(iter.next().unwrap().region.id == 1);
+                    assert!(iter.next().unwrap().region.id == 2);
+                    assert!(iter.next().unwrap().region.id == 3);
+                    assert!(iter.next().is_none());
+                }),
+            )
+            .unwrap();
+
+        // Test seek for partial regions
+        provider
+            .seek_region(
+                b"k04",
+                Box::new(|iter| {
+                    assert!(iter.next().unwrap().region.id == 2);
+                    assert!(iter.next().unwrap().region.id == 3);
+                    assert!(iter.next().is_none());
+                }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_get_top_regions() {
+        let mut collector =
+            RegionCollector::new(Arc::new(RwLock::new(HashSet::default())), Box::new(|| 10));
+
+        let test_set = vec![
+            // mvcc amp 5000
+            (1, b"".to_vec(), b"k10".to_vec(), 1_000_000, 0, 200 - 1),
+            // mvcc amp 5
+            (
+                2,
+                b"k10".to_vec(),
+                b"k20".to_vec(),
+                1_000_000,
+                0,
+                2_000_000 - 1,
+            ),
+            // mvcc amp 50, filtered by mvcc amp
+            (3, b"k20".to_vec(), b"k30".to_vec(), 0, 100_000, 2_000 - 1),
+            // mvcc amp 100
+            (
+                4,
+                b"k30".to_vec(),
+                b"k40".to_vec(),
+                100_000,
+                100_000,
+                2_000 - 1,
+            ),
+            // mvcc amp 1000, filtered by next + prev
+            (5, b"k40".to_vec(), b"k50".to_vec(), 1000, 0, 0),
+        ];
+
+        let mut region1 = None;
+        let mut region4 = None;
+        for (id, start, end, next, prev, processed_keys) in test_set {
+            let mut region = Region::default();
+            region.set_id(id);
+            region.set_start_key(start);
+            region.set_end_key(end);
+            let mut epoch = RegionEpoch::new();
+            epoch.set_version(10);
+            region.set_region_epoch(epoch);
+            if id == 1 {
+                region1 = Some(region.clone());
+            } else if id == 4 {
+                region4 = Some(region.clone());
+            }
+
+            collector.handle_raftstore_event(RaftStoreEvent::CreateRegion {
+                region: region.clone(),
+                role: StateRole::Leader,
+            });
+            let mut stat = RegionStat::default();
+            stat.cop_detail = RegionWriteCfCopDetail::new(next, prev, processed_keys);
+            collector.handle_raftstore_event(RaftStoreEvent::UpdateRegionActivity {
+                region,
+                activity: RegionActivity { region_stat: stat },
+            });
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cb = Box::new(move |regions| {
+            tx.send(regions).unwrap();
+        });
+
+        collector.handle_get_top_regions(4, cb.clone());
+        let regions = rx
+            .recv()
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r.id)
+            .collect::<Vec<_>>();
+        assert_eq!(regions, vec![1, 4, 3]);
+
+        let mut region1 = region1.unwrap();
+        region1.set_is_in_flashback(true);
+        collector.handle_raftstore_event(RaftStoreEvent::UpdateRegion {
+            region: region1,
+            role: StateRole::Leader,
+        });
+
+        collector.handle_raftstore_event(RaftStoreEvent::RoleChange {
+            region: region4.unwrap(),
+            role: StateRole::Follower,
+            initialized: true,
+        });
+
+        collector.handle_get_top_regions(4, cb);
+        let regions = rx
+            .recv()
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r.id)
+            .collect::<Vec<_>>();
+        assert_eq!(vec![3], regions);
     }
 }

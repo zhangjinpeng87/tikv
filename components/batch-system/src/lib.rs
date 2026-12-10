@@ -6,17 +6,19 @@ mod fsm;
 mod mailbox;
 mod metrics;
 mod router;
+mod scheduler;
 
 #[cfg(feature = "test-runner")]
 pub mod test_runner;
 
 pub use self::{
     batch::{
-        create_system, BatchRouter, BatchSystem, FsmTypes, HandleResult, HandlerBuilder,
-        PollHandler, Poller, PoolState,
+        BatchRouter, BatchSystem, FsmTypes, HandleResult, HandlerBuilder, PollHandler, Poller,
+        PoolState, create_system, set_poller_thread_priority,
     },
     config::Config,
-    fsm::{Fsm, Priority},
+    fsm::{Fsm, FsmScheduler, Priority},
     mailbox::{BasicMailbox, Mailbox},
+    metrics::FsmType,
     router::Router,
 };

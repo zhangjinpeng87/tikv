@@ -1,37 +1,38 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(test)]
-#![feature(duration_consts_float)]
 
 #[macro_use]
 extern crate lazy_static;
-
 #[cfg(test)]
 extern crate test;
-
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
-mod file;
-mod io_stats;
-mod metrics;
-mod metrics_manager;
-mod rate_limiter;
-
-pub use std::fs::{
-    canonicalize, create_dir, create_dir_all, hard_link, metadata, read_dir, read_link, remove_dir,
-    remove_dir_all, remove_file, rename, set_permissions, symlink_metadata, DirBuilder, DirEntry,
-    FileType, Metadata, Permissions, ReadDir,
+#[cfg(any(test, feature = "testexport"))]
+use std::cell::Cell;
+pub use std::{
+    convert::TryFrom,
+    fs::{
+        DirBuilder, DirEntry, FileType, Metadata, Permissions, ReadDir, canonicalize, create_dir,
+        create_dir_all, hard_link, metadata, read_dir, read_link, remove_dir, remove_dir_all,
+        remove_file, rename, set_permissions, symlink_metadata,
+    },
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
     path::Path,
+    pin::Pin,
     str::FromStr,
     sync::{Arc, Mutex},
+    task::{Context, Poll, ready},
 };
 
 pub use file::{File, OpenOptions};
-pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
+pub use io_stats::{
+    fetch_io_bytes, get_io_type, get_thread_io_bytes_total, init as init_io_stats_collector,
+    set_io_type,
+};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
 use online_config::ConfigValue;
 use openssl::{
@@ -39,21 +40,28 @@ use openssl::{
     hash::{self, Hasher, MessageDigest},
 };
 pub use rate_limiter::{
-    get_io_rate_limiter, set_io_rate_limiter, IOBudgetAdjustor, IORateLimitMode, IORateLimiter,
-    IORateLimiterStatistics,
+    IoBudgetAdjustor, IoRateLimitMode, IoRateLimiter, IoRateLimiterStatistics, get_io_rate_limiter,
+    set_io_rate_limiter,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use strum::{EnumCount, EnumIter};
+use tokio::io::{AsyncRead, ReadBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IOOp {
+mod file;
+mod io_stats;
+mod metrics;
+mod metrics_manager;
+mod rate_limiter;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IoOp {
     Read,
     Write,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumCount, EnumIter)]
-pub enum IOType {
+#[derive(Clone, Copy, Debug, PartialEq, Hash, EnumCount, EnumIter)]
+pub enum IoType {
     Other = 0,
     // Including coprocessor and storage read.
     ForegroundRead = 1,
@@ -69,52 +77,54 @@ pub enum IOType {
     Gc = 8,
     Import = 9,
     Export = 10,
+    RewriteLog = 11,
 }
 
-impl IOType {
+impl IoType {
     pub fn as_str(&self) -> &str {
         match *self {
-            IOType::Other => "other",
-            IOType::ForegroundRead => "foreground_read",
-            IOType::ForegroundWrite => "foreground_write",
-            IOType::Flush => "flush",
-            IOType::LevelZeroCompaction => "level_zero_compaction",
-            IOType::Compaction => "compaction",
-            IOType::Replication => "replication",
-            IOType::LoadBalance => "load_balance",
-            IOType::Gc => "gc",
-            IOType::Import => "import",
-            IOType::Export => "export",
+            IoType::Other => "other",
+            IoType::ForegroundRead => "foreground_read",
+            IoType::ForegroundWrite => "foreground_write",
+            IoType::Flush => "flush",
+            IoType::LevelZeroCompaction => "level_zero_compaction",
+            IoType::Compaction => "compaction",
+            IoType::Replication => "replication",
+            IoType::LoadBalance => "load_balance",
+            IoType::Gc => "gc",
+            IoType::Import => "import",
+            IoType::Export => "export",
+            IoType::RewriteLog => "log_rewrite",
         }
     }
 }
 
-pub struct WithIOType {
-    previous_io_type: IOType,
+pub struct WithIoType {
+    previous_io_type: IoType,
 }
 
-impl WithIOType {
-    pub fn new(new_io_type: IOType) -> WithIOType {
+impl WithIoType {
+    pub fn new(new_io_type: IoType) -> WithIoType {
         let previous_io_type = get_io_type();
         set_io_type(new_io_type);
-        WithIOType { previous_io_type }
+        WithIoType { previous_io_type }
     }
 }
 
-impl Drop for WithIOType {
+impl Drop for WithIoType {
     fn drop(&mut self) {
         set_io_type(self.previous_io_type);
     }
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
-pub struct IOBytes {
-    read: u64,
-    write: u64,
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IoBytes {
+    pub read: u64,
+    pub write: u64,
 }
 
-impl std::ops::Sub for IOBytes {
+impl std::ops::Sub for IoBytes {
     type Output = Self;
 
     fn sub(self, other: Self) -> Self::Output {
@@ -125,41 +135,181 @@ impl std::ops::Sub for IOBytes {
     }
 }
 
+impl std::ops::AddAssign for IoBytes {
+    fn add_assign(&mut self, rhs: Self) {
+        self.read += rhs.read;
+        self.write += rhs.write;
+    }
+}
+
+#[cfg(not(any(test, feature = "testexport")))]
+fn get_thread_io_bytes_stats() -> Result<IoBytes, String> {
+    get_thread_io_bytes_total()
+}
+
+/// Simulates getting the IO bytes stats for the current thread in test
+/// scenarios.
+///
+/// This function retrieves the thread-local IO stats and adds the current
+/// mock delta values (both read and write) to it. The mock delta is updated
+/// on each invocation, simulating incremental IO operations. This is useful
+/// for testing scenarios where the IO stats change over time.
+#[cfg(any(test, feature = "testexport"))]
+fn get_thread_io_bytes_stats() -> Result<IoBytes, String> {
+    fail::fail_point!("failed_to_get_thread_io_bytes_stats", |_| {
+        Err("get_thread_io_bytes_total failed".into())
+    });
+    thread_local! {
+        static TOTAL_BYTES: Cell<IoBytes> = Cell::new(IoBytes::default());
+    }
+    TOTAL_BYTES.with(|stats| {
+        let mut current_stats = stats.get();
+
+        // Add the mock IO bytes to the stats.
+        current_stats.read += (|| {
+            fail::fail_point!("delta_read_io_bytes", |d| d
+                .unwrap()
+                .parse::<u64>()
+                .unwrap());
+            0
+        })();
+        current_stats.write += (|| {
+            fail::fail_point!("delta_write_io_bytes", |d| d
+                .unwrap()
+                .parse::<u64>()
+                .unwrap());
+            0
+        })();
+
+        stats.set(current_stats);
+        Ok(current_stats)
+    })
+}
+
+/// A utility struct to track I/O bytes with error-tolerant initialization.
+///
+/// This struct is used to compute the delta (difference) of I/O bytes between
+/// successive calls to `get_thread_io_bytes_total`. It handles cases where the
+/// first call to `get_thread_io_bytes_total` may fail by ignoring I/O bytes
+/// until a successful value is obtained.
+///
+/// Detail explanation:
+/// 1. On the first successful call to `get_thread_io_bytes_total`, the value is
+///    treated as the initial baseline.
+/// 2. If `get_thread_io_bytes_total` fails initially, all I/O bytes before a
+///    successful call are ignored.
+/// 3. Once initialized, this struct calculates the delta between successive
+///    values from `get_thread_io_bytes_total`.
+pub struct IoBytesTracker {
+    // A flag indicating whether the tracker has been successfully initialized.
+    initialized: bool,
+    // Stores the previous successfully fetched I/O bytes. Used to calculate deltas.
+    prev_io_bytes: IoBytes,
+    // Stores the initial successfully fetched I/O bytes.
+    initial_io_bytes: IoBytes,
+}
+impl IoBytesTracker {
+    /// Creates a new `IoBytesTracker` and attempts to initialize it.
+    ///
+    /// If `get_thread_io_bytes_total` succeeds during initialization,
+    /// the tracker is marked as initialized and ready to compute deltas.
+    /// Otherwise, it will defer initialization until the next successful
+    /// `update`.
+    pub fn new() -> Self {
+        let mut tracker = IoBytesTracker {
+            initialized: false,
+            prev_io_bytes: IoBytes::default(),
+            initial_io_bytes: IoBytes::default(),
+        };
+        tracker.update(); // Attempt to initialize immediately
+        tracker
+    }
+
+    /// Update the tracker with the current I/O bytes.
+    /// If initialization failed previously, it will initialize on the first
+    /// successful fetch. Returns the delta of I/O bytes if initialized,
+    /// otherwise returns None.
+    pub fn update(&mut self) -> Option<IoBytes> {
+        match get_thread_io_bytes_stats() {
+            Ok(current_io_bytes) => {
+                if self.initialized {
+                    let read_delta = current_io_bytes.read - self.prev_io_bytes.read;
+                    let write_delta = current_io_bytes.write - self.prev_io_bytes.write;
+                    self.prev_io_bytes = current_io_bytes;
+                    Some(IoBytes {
+                        read: read_delta,
+                        write: write_delta,
+                    })
+                } else {
+                    // Initialize on the first successful fetch
+                    self.prev_io_bytes = current_io_bytes;
+                    self.initialized = true;
+                    self.initial_io_bytes = current_io_bytes;
+                    None // No delta to report yet
+                }
+            }
+            Err(_) => {
+                // Skip updates if the current fetch fails
+                None
+            }
+        }
+    }
+
+    /// Returns the total accumulated I/O bytes.
+    pub fn get_total_io_bytes(&self) -> IoBytes {
+        IoBytes {
+            read: self.prev_io_bytes.read - self.initial_io_bytes.read,
+            write: self.prev_io_bytes.write - self.initial_io_bytes.write,
+        }
+    }
+}
+
+impl Default for IoBytesTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[repr(u32)]
-#[derive(Debug, Clone, PartialEq, Eq, Copy, EnumCount)]
-pub enum IOPriority {
+#[derive(Debug, Clone, PartialEq, Copy, EnumCount)]
+pub enum IoPriority {
     Low = 0,
     Medium = 1,
     High = 2,
 }
 
-impl IOPriority {
+impl IoPriority {
     pub fn as_str(&self) -> &str {
         match *self {
-            IOPriority::Low => "low",
-            IOPriority::Medium => "medium",
-            IOPriority::High => "high",
+            IoPriority::Low => "low",
+            IoPriority::Medium => "medium",
+            IoPriority::High => "high",
         }
     }
 
-    fn unsafe_from_u32(i: u32) -> Self {
-        unsafe { std::mem::transmute(i) }
+    fn from_u32(i: u32) -> Self {
+        match i {
+            0 => IoPriority::Low,
+            1 => IoPriority::Medium,
+            2 => IoPriority::High,
+            _ => panic!("unknown io priority {}", i),
+        }
     }
 }
 
-impl std::str::FromStr for IOPriority {
+impl std::str::FromStr for IoPriority {
     type Err = String;
-    fn from_str(s: &str) -> Result<IOPriority, String> {
+    fn from_str(s: &str) -> Result<IoPriority, String> {
         match s {
-            "low" => Ok(IOPriority::Low),
-            "medium" => Ok(IOPriority::Medium),
-            "high" => Ok(IOPriority::High),
+            "low" => Ok(IoPriority::Low),
+            "medium" => Ok(IoPriority::Medium),
+            "high" => Ok(IoPriority::High),
             s => Err(format!("expect: low, medium or high, got: {:?}", s)),
         }
     }
 }
 
-impl Serialize for IOPriority {
+impl Serialize for IoPriority {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -168,25 +318,25 @@ impl Serialize for IOPriority {
     }
 }
 
-impl<'de> Deserialize<'de> for IOPriority {
+impl<'de> Deserialize<'de> for IoPriority {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         use serde::de::{Error, Unexpected, Visitor};
         struct StrVistor;
-        impl<'de> Visitor<'de> for StrVistor {
-            type Value = IOPriority;
+        impl Visitor<'_> for StrVistor {
+            type Value = IoPriority;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(formatter, "a IO priority")
             }
 
-            fn visit_str<E>(self, value: &str) -> Result<IOPriority, E>
+            fn visit_str<E>(self, value: &str) -> Result<IoPriority, E>
             where
                 E: Error,
             {
-                let p = match IOPriority::from_str(&*value.trim().to_lowercase()) {
+                let p = match IoPriority::from_str(&value.trim().to_lowercase()) {
                     Ok(p) => p,
                     _ => {
                         return Err(E::invalid_value(
@@ -203,21 +353,19 @@ impl<'de> Deserialize<'de> for IOPriority {
     }
 }
 
-impl From<IOPriority> for ConfigValue {
-    fn from(mode: IOPriority) -> ConfigValue {
-        ConfigValue::IOPriority(mode.as_str().to_owned())
+impl From<IoPriority> for ConfigValue {
+    fn from(mode: IoPriority) -> ConfigValue {
+        ConfigValue::String(mode.as_str().to_owned())
     }
 }
 
-impl From<ConfigValue> for IOPriority {
-    fn from(c: ConfigValue) -> IOPriority {
-        if let ConfigValue::IOPriority(s) = c {
-            match IOPriority::from_str(s.as_str()) {
-                Ok(p) => p,
-                _ => panic!("expect: low, medium, high, got: {:?}", s),
-            }
+impl TryFrom<ConfigValue> for IoPriority {
+    type Error = String;
+    fn try_from(c: ConfigValue) -> Result<IoPriority, Self::Error> {
+        if let ConfigValue::String(s) = c {
+            Self::from_str(s.as_str())
         } else {
-            panic!("expect: ConfigValue::IOPriority, got: {:?}", c);
+            panic!("expect: ConfigValue::String, got: {:?}", c);
         }
     }
 }
@@ -280,7 +428,8 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     copy_imp(from.as_ref(), to.as_ref(), false /* sync */)
 }
 
-/// Copies the contents and permission bits of one file to another, then synchronizes.
+/// Copies the contents and permission bits of one file to another, then
+/// synchronizes.
 pub fn copy_and_sync<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     copy_imp(from.as_ref(), to.as_ref(), true /* sync */)
 }
@@ -295,8 +444,8 @@ pub fn file_exists<P: AsRef<Path>>(file: P) -> bool {
     path.exists() && path.is_file()
 }
 
-/// Deletes given path from file system. Returns `true` on success, `false` if the file doesn't exist.
-/// Otherwise the raw error will be returned.
+/// Deletes given path from file system. Returns `true` on success, `false` if
+/// the file doesn't exist. Otherwise the raw error will be returned.
 pub fn delete_file_if_exist<P: AsRef<Path>>(file: P) -> io::Result<bool> {
     match remove_file(&file) {
         Ok(_) => Ok(true),
@@ -305,8 +454,8 @@ pub fn delete_file_if_exist<P: AsRef<Path>>(file: P) -> io::Result<bool> {
     }
 }
 
-/// Deletes given path from file system. Returns `true` on success, `false` if the directory doesn't
-/// exist. Otherwise the raw error will be returned.
+/// Deletes given path from file system. Returns `true` on success, `false` if
+/// the directory doesn't exist. Otherwise the raw error will be returned.
 pub fn delete_dir_if_exist<P: AsRef<Path>>(dir: P) -> io::Result<bool> {
     match remove_dir_all(&dir) {
         Ok(_) => Ok(true),
@@ -315,8 +464,9 @@ pub fn delete_dir_if_exist<P: AsRef<Path>>(dir: P) -> io::Result<bool> {
     }
 }
 
-/// Creates a new, empty directory at the provided path. Returns `true` on success,
-/// `false` if the directory already exists. Otherwise the raw error will be returned.
+/// Creates a new, empty directory at the provided path. Returns `true` on
+/// success, `false` if the directory already exists. Otherwise the raw error
+/// will be returned.
 pub fn create_dir_if_not_exist<P: AsRef<Path>>(dir: P) -> io::Result<bool> {
     match create_dir(&dir) {
         Ok(_) => Ok(true),
@@ -411,6 +561,34 @@ impl<R: Read> Read for Sha256Reader<R> {
     }
 }
 
+impl<R: AsyncRead + Unpin> AsyncRead for Sha256Reader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let initial_filled_len = buf.filled().len();
+        ready!(Pin::new(&mut self.reader).poll_read(cx, buf))?;
+
+        let filled_len = buf.filled().len();
+        if initial_filled_len == filled_len {
+            return Poll::Ready(Ok(()));
+        }
+        let new_data = &buf.filled()[initial_filled_len..filled_len];
+
+        // Update the hasher with the read data
+        let mut hasher = self
+            .hasher
+            .lock()
+            .expect("failed to lock hasher in Sha256Reader async read");
+        if let Err(e) = hasher.update(new_data) {
+            return Poll::Ready(Err(io::Error::other(e)));
+        }
+
+        Poll::Ready(Ok(()))
+    }
+}
+
 pub const SPACE_PLACEHOLDER_FILE: &str = "space_placeholder_file";
 
 /// Create a file with hole, to reserve space for TiKV.
@@ -423,7 +601,7 @@ pub fn reserve_space_for_recover<P: AsRef<Path>>(data_dir: P, file_size: u64) ->
         delete_file_if_exist(&path)?;
     }
     fn do_reserve(dir: &Path, path: &Path, file_size: u64) -> io::Result<()> {
-        let f = File::create(&path)?;
+        let f = File::create(path)?;
         f.allocate(file_size)?;
         f.sync_all()?;
         sync_dir(dir)
@@ -443,7 +621,7 @@ pub fn reserve_space_for_recover<P: AsRef<Path>>(data_dir: P, file_size: u64) ->
 mod tests {
     use std::{io::Write, iter};
 
-    use rand::{distributions::Alphanumeric, thread_rng, Rng};
+    use rand::{Rng, distributions::Alphanumeric, thread_rng};
     use tempfile::{Builder, TempDir};
 
     use super::*;
@@ -480,7 +658,7 @@ mod tests {
 
         // Ensure it works for non-existent file.
         let non_existent_file = dir_path.join("non_existent_file");
-        assert!(get_file_size(&non_existent_file).is_err());
+        get_file_size(non_existent_file).unwrap_err();
     }
 
     #[test]
@@ -501,7 +679,7 @@ mod tests {
         assert_eq!(file_exists(&existent_file), true);
 
         let non_existent_file = dir_path.join("non_existent_file");
-        assert_eq!(file_exists(&non_existent_file), false);
+        assert_eq!(file_exists(non_existent_file), false);
     }
 
     #[test]
@@ -522,7 +700,7 @@ mod tests {
         assert_eq!(file_exists(&existent_file), false);
 
         let non_existent_file = dir_path.join("non_existent_file");
-        delete_file_if_exist(&non_existent_file).unwrap();
+        delete_file_if_exist(non_existent_file).unwrap();
     }
 
     fn gen_rand_file<P: AsRef<Path>>(path: P, size: usize) -> u32 {
@@ -604,5 +782,51 @@ mod tests {
         assert_eq!(meta.len(), reserve_size);
         reserve_space_for_recover(data_path, 0).unwrap();
         assert!(!file.exists());
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_io_bytes_tracker_normal() {
+        fail::cfg("delta_read_io_bytes", "return(100)").unwrap();
+        fail::cfg("delta_write_io_bytes", "return(50)").unwrap();
+        let mut io_tracker = IoBytesTracker::new();
+        assert_eq!(io_tracker.prev_io_bytes.read, 100);
+        assert_eq!(io_tracker.prev_io_bytes.write, 50);
+        assert_eq!(io_tracker.initialized, true);
+        let io_bytes = io_tracker.update();
+        assert_eq!(io_bytes.unwrap().read, 100);
+        assert_eq!(io_bytes.unwrap().write, 50);
+        assert_eq!(io_tracker.prev_io_bytes.read, 200);
+        assert_eq!(io_tracker.prev_io_bytes.write, 100);
+
+        let total_io_bytes = io_tracker.get_total_io_bytes();
+        assert_eq!(total_io_bytes.read, 100);
+        assert_eq!(total_io_bytes.write, 50);
+        let _ = io_tracker.update();
+        let total_io_bytes = io_tracker.get_total_io_bytes();
+        assert_eq!(total_io_bytes.read, 200);
+        assert_eq!(total_io_bytes.write, 100);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_io_bytes_tracker_initialization_failure() {
+        fail::cfg("failed_to_get_thread_io_bytes_stats", "1*return").unwrap();
+        fail::cfg("delta_read_io_bytes", "return(100)").unwrap();
+        fail::cfg("delta_write_io_bytes", "return(50)").unwrap();
+
+        let mut io_tracker = IoBytesTracker::new();
+        assert_eq!(io_tracker.initialized, false);
+        assert_eq!(io_tracker.prev_io_bytes.read, 0);
+        assert_eq!(io_tracker.prev_io_bytes.write, 0);
+        let io_bytes = io_tracker.update();
+        assert!(io_bytes.is_none());
+        assert_eq!(io_tracker.prev_io_bytes.read, 100);
+        assert_eq!(io_tracker.prev_io_bytes.write, 50);
+        let io_bytes = io_tracker.update();
+        assert_eq!(io_bytes.unwrap().read, 100);
+        assert_eq!(io_bytes.unwrap().write, 50);
+        assert_eq!(io_tracker.prev_io_bytes.read, 200);
+        assert_eq!(io_tracker.prev_io_bytes.write, 100);
     }
 }

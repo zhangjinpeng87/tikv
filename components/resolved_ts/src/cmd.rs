@@ -1,5 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt::{Debug, Formatter};
+
 use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::{
@@ -7,6 +9,7 @@ use kvproto::{
     raft_cmdpb::{AdminCmdType, CmdType, Request},
 };
 use raftstore::coprocessor::{Cmd, CmdBatch, ObserveLevel};
+use tikv_util::Either;
 use txn_types::{
     Key, Lock, LockType, TimeStamp, Value, Write, WriteBatchFlags, WriteRef, WriteType,
 };
@@ -18,6 +21,7 @@ pub enum ChangeRow {
         start_ts: TimeStamp,
         lock_type: LockType,
         value: Option<Value>,
+        generation: u64,
     },
     Commit {
         key: Key,
@@ -33,6 +37,7 @@ pub enum ChangeRow {
         commit_ts: TimeStamp,
         value: Option<Value>,
     },
+    IngestSsT,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -49,6 +54,7 @@ impl ChangeLog {
             .map(|cmd| {
                 let Cmd {
                     index,
+                    term: _,
                     mut request,
                     mut response,
                 } = cmd;
@@ -57,8 +63,11 @@ impl ChangeLog {
                         let flags =
                             WriteBatchFlags::from_bits_truncate(request.get_header().get_flags());
                         let is_one_pc = flags.contains(WriteBatchFlags::ONE_PC);
-                        let changes = group_row_changes(request.requests.into());
-                        let rows = Self::encode_rows(changes, is_one_pc);
+                        let (changes, has_ingest_sst) = group_row_changes(request.requests.into());
+                        let mut rows = Self::encode_rows(changes, is_one_pc);
+                        if has_ingest_sst {
+                            rows.push(ChangeRow::IngestSsT);
+                        }
                         ChangeLog::Rows { index, rows }
                     } else {
                         ChangeLog::Admin(request.take_admin_request().get_cmd_type())
@@ -110,6 +119,7 @@ impl ChangeLog {
                             short_value,
                             ts,
                             lock_type,
+                            generation,
                             ..
                         } = lock;
                         let value = default.map_or(short_value, |v| Some(v.into_put().1));
@@ -118,6 +128,7 @@ impl ChangeLog {
                             start_ts: ts,
                             lock_type,
                             value,
+                            generation,
                         }
                     }),
                 (None, Some(KeyOp::Delete), _) => Some(ChangeRow::Commit {
@@ -134,10 +145,12 @@ impl ChangeLog {
 
 pub(crate) fn decode_write(key: &[u8], value: &[u8], is_apply: bool) -> Option<Write> {
     let write = WriteRef::parse(value).ok()?.to_owned();
-    // Drop the record it self but keep only the overlapped rollback information if gc_fence exists.
+    // Drop the record it self but keep only the overlapped rollback information if
+    // gc_fence exists.
     if is_apply && write.gc_fence.is_some() {
         // `gc_fence` is set means the write record has been rewritten.
-        // Currently the only case is writing overlapped_rollback. And in this case
+        // Currently the only case is writing overlapped_rollback. And in this case we
+        // can safely ignore the writing operation.
         assert!(write.has_overlapped_rollback);
         assert_ne!(write.write_type, WriteType::Rollback);
         return None;
@@ -151,25 +164,55 @@ pub(crate) fn decode_write(key: &[u8], value: &[u8], is_apply: bool) -> Option<W
     }
 }
 
+#[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(crate) fn decode_lock(key: &[u8], value: &[u8]) -> Option<Lock> {
-    let lock = Lock::parse(value).ok()?;
-    match lock.lock_type {
-        LockType::Put | LockType::Delete => Some(lock),
-        other => {
-            debug!("skip lock record";
-                "type" => ?other,
-                "start_ts" => ?lock.ts,
-                "key" => log_wrappers::Value(key),
-                "for_update_ts" => ?lock.for_update_ts);
+    match txn_types::decode_lock_type(value).ok()? {
+        LockType::Put | LockType::Delete => match txn_types::parse_lock(value).ok()? {
+            Either::Left(lock) => Some(lock),
+            Either::Right(..) => unreachable!("lock type Put/Delete cannot be SharedLocks"),
+        },
+        _ => {
+            #[cfg(debug_assertions)]
+            {
+                match txn_types::parse_lock(value).ok()? {
+                    Either::Left(lock) => {
+                        debug!("skip lock record";
+                            "type" => ?lock.lock_type,
+                            "start_ts" => ?lock.ts,
+                            "key" => log_wrappers::Value(key),
+                            "for_update_ts" => ?lock.for_update_ts);
+                    }
+                    Either::Right(shared_locks) => {
+                        debug!("skip shared locks record";
+                            "key" => log_wrappers::Value(key),
+                            "len" => shared_locks.len());
+                    }
+                };
+            }
             None
         }
     }
 }
 
-#[derive(Debug)]
 enum KeyOp {
     Put(Option<TimeStamp>, Vec<u8>),
     Delete,
+}
+
+impl Debug for KeyOp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyOp::Put(ts, value) => {
+                write!(
+                    f,
+                    "Put(ts:{:?}, value:{:?})",
+                    ts,
+                    log_wrappers::Value(value)
+                )
+            }
+            KeyOp::Delete => write!(f, "Delete"),
+        }
+    }
 }
 
 impl KeyOp {
@@ -181,19 +224,24 @@ impl KeyOp {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct RowChange {
     write: Option<KeyOp>,
     lock: Option<KeyOp>,
     default: Option<KeyOp>,
 }
 
-fn group_row_changes(requests: Vec<Request>) -> HashMap<Key, RowChange> {
+fn group_row_changes(requests: Vec<Request>) -> (HashMap<Key, RowChange>, bool) {
     let mut changes: HashMap<Key, RowChange> = HashMap::default();
-    // The changes about default cf was recorded here and need to be matched with a `write` or a `lock`.
+    // The changes about default cf was recorded here and need to be matched with a
+    // `write` or a `lock`.
     let mut unmatched_default = HashMap::default();
+    let mut has_ingest_sst = false;
     for mut req in requests {
         match req.get_cmd_type() {
+            CmdType::IngestSst => {
+                has_ingest_sst = true;
+            }
             CmdType::Put => {
                 let mut put = req.take_put();
                 let key = Key::from_encoded(put.take_key());
@@ -202,15 +250,31 @@ fn group_row_changes(requests: Vec<Request>) -> HashMap<Key, RowChange> {
                     CF_WRITE => {
                         if let Ok(ts) = key.decode_ts() {
                             let key = key.truncate_ts().unwrap();
-                            let mut row = changes.entry(key).or_default();
+                            let row = changes.entry(key).or_default();
                             assert!(row.write.is_none());
                             row.write = Some(KeyOp::Put(Some(ts), value));
                         }
                     }
                     CF_LOCK => {
-                        let mut row = changes.entry(key).or_default();
-                        assert!(row.lock.is_none());
-                        row.lock = Some(KeyOp::Put(None, value));
+                        match changes.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut occupied_entry) => {
+                                if occupied_entry.get().lock.is_some() {
+                                    error!(
+                                        "there is already row={:?} with same key processing key={:?} value={:?}",
+                                        occupied_entry.get(),
+                                        log_wrappers::Value::key(occupied_entry.key().as_encoded()),
+                                        log_wrappers::Value::value(&value),
+                                    );
+                                }
+                                assert!(occupied_entry.get().lock.is_none());
+                                occupied_entry.get_mut().lock = Some(KeyOp::Put(None, value));
+                            }
+                            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+                                let mut row_change = RowChange::default();
+                                row_change.lock = Some(KeyOp::Put(None, value));
+                                vacant_entry.insert(row_change);
+                            }
+                        };
                     }
                     "" | CF_DEFAULT => {
                         if let Ok(ts) = key.decode_ts() {
@@ -228,7 +292,7 @@ fn group_row_changes(requests: Vec<Request>) -> HashMap<Key, RowChange> {
                 match delete.cf.as_str() {
                     CF_LOCK => {
                         let key = Key::from_encoded(delete.take_key());
-                        let mut row = changes.entry(key).or_default();
+                        let row = changes.entry(key).or_default();
                         row.lock = Some(KeyOp::Delete);
                     }
                     "" | CF_WRITE | CF_DEFAULT => {}
@@ -250,11 +314,11 @@ fn group_row_changes(requests: Vec<Request>) -> HashMap<Key, RowChange> {
             row.default = Some(default);
         }
     }
-    changes
+    (changes, has_ingest_sst)
 }
 
-/// Filter non-lock related data (i.e `default_cf` data), the implement is subject to
-/// how `group_row_changes` and `encode_rows` encode `ChangeRow`
+/// Filter non-lock related data (i.e `default_cf` data), the implement is
+/// subject to how `group_row_changes` and `encode_rows` encode `ChangeRow`
 pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
     if cmd_batch.is_empty() {
         return None;
@@ -271,7 +335,7 @@ pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
                         CmdType::Delete => req.get_delete().cf.as_str(),
                         _ => "",
                     };
-                    cf == CF_LOCK || cf == CF_WRITE
+                    cf == CF_LOCK || cf == CF_WRITE || req.get_cmd_type() == CmdType::IngestSst
                 });
                 cmd.request.set_requests(requests.into());
             }
@@ -283,49 +347,64 @@ pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
 #[cfg(test)]
 mod tests {
     use concurrency_manager::ConcurrencyManager;
-    use kvproto::kvrpcpb::AssertionLevel;
+    use kvproto::{
+        kvrpcpb::{AssertionLevel, PrewriteRequestPessimisticAction::*},
+        raft_cmdpb::{CmdType, Request},
+    };
     use tikv::storage::{
-        kv::{MockEngineBuilder, TestEngineBuilder},
-        lock_manager::DummyLockManager,
-        mvcc::{tests::write, Mutation, MvccTxn, SnapshotReader},
-        txn::{
-            commands::one_pc_commit_ts, prewrite, tests::*, CommitKind, TransactionKind,
-            TransactionProperties,
-        },
         Engine,
+        kv::{MockEngineBuilder, TestEngineBuilder},
+        mvcc::{Mutation, MvccTxn, SnapshotReader, tests::write},
+        txn::{
+            CommitKind, TransactionKind, TransactionProperties, commands::one_pc_commit, prewrite,
+            tests::*,
+        },
     };
     use tikv_kv::Modify;
     use txn_types::{Key, LockType, WriteType};
 
-    use super::{group_row_changes, ChangeLog, ChangeRow};
+    use super::{ChangeLog, ChangeRow, group_row_changes};
 
     #[test]
     fn test_cmd_encode() {
         let rocks_engine = TestEngineBuilder::new().build().unwrap();
-        let engine = MockEngineBuilder::from_rocks_engine(rocks_engine).build();
+        let mut engine = MockEngineBuilder::from_rocks_engine(rocks_engine).build();
 
-        let reqs = vec![Modify::Put("default", Key::from_raw(b"k1"), b"v1".to_vec()).into()];
-        assert!(ChangeLog::encode_rows(group_row_changes(reqs), false).is_empty());
+        let mut reqs = vec![Modify::Put("default", Key::from_raw(b"k1"), b"v1".to_vec()).into()];
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::IngestSst);
+        reqs.push(req);
+        let (changes, has_ingest_sst) = group_row_changes(reqs);
+        assert_eq!(has_ingest_sst, true);
+        assert!(ChangeLog::encode_rows(changes, false).is_empty());
 
-        must_prewrite_put(&engine, b"k1", b"v1", b"k1", 1);
-        must_commit(&engine, b"k1", 1, 2);
+        must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 1);
+        must_commit(&mut engine, b"k1", 1, 2);
 
-        must_prewrite_put(&engine, b"k1", b"v2", b"k1", 3);
-        must_rollback(&engine, b"k1", 3, false);
+        must_prewrite_put(&mut engine, b"k1", b"v2", b"k1", 3);
+        must_rollback(&mut engine, b"k1", 3, false);
 
-        must_prewrite_put(&engine, b"k1", &[b'v'; 512], b"k1", 4);
-        must_commit(&engine, b"k1", 4, 5);
+        must_prewrite_put(&mut engine, b"k1", &[b'v'; 512], b"k1", 4);
+        must_commit(&mut engine, b"k1", 4, 5);
 
-        must_prewrite_put(&engine, b"k1", b"v3", b"k1", 5);
-        must_rollback(&engine, b"k1", 5, false);
+        must_prewrite_put(&mut engine, b"k1", b"v3", b"pk", 5);
+        must_rollback(&mut engine, b"k1", 5, false);
+
+        must_prewrite_put(&mut engine, b"k1", b"v4", b"k1", 6);
+        must_commit(&mut engine, b"k1", 6, 7);
+
+        must_prewrite_put(&mut engine, b"k1", b"v5", b"k1", 7);
+        must_rollback(&mut engine, b"k1", 7, true);
 
         let k1 = Key::from_raw(b"k1");
         let rows: Vec<_> = engine
             .take_last_modifies()
             .into_iter()
             .flat_map(|m| {
-                let reqs = m.into_iter().map(Into::into).collect();
-                ChangeLog::encode_rows(group_row_changes(reqs), false)
+                let reqs: Vec<Request> = m.into_iter().map(Into::into).collect();
+                let (changes, has_ingest_sst) = group_row_changes(reqs);
+                assert_eq!(has_ingest_sst, false);
+                ChangeLog::encode_rows(changes, false)
             })
             .collect();
 
@@ -335,6 +414,7 @@ mod tests {
                 start_ts: 1.into(),
                 value: Some(b"v1".to_vec()),
                 lock_type: LockType::Put,
+                generation: 0,
             },
             ChangeRow::Commit {
                 key: k1.clone(),
@@ -347,6 +427,7 @@ mod tests {
                 start_ts: 3.into(),
                 value: Some(b"v2".to_vec()),
                 lock_type: LockType::Put,
+                generation: 0,
             },
             ChangeRow::Commit {
                 key: k1.clone(),
@@ -359,6 +440,7 @@ mod tests {
                 start_ts: 4.into(),
                 value: Some(vec![b'v'; 512]),
                 lock_type: LockType::Put,
+                generation: 0,
             },
             ChangeRow::Commit {
                 key: k1.clone(),
@@ -371,6 +453,7 @@ mod tests {
                 start_ts: 5.into(),
                 value: Some(b"v3".to_vec()),
                 lock_type: LockType::Put,
+                generation: 0,
             },
             ChangeRow::Commit {
                 key: k1.clone(),
@@ -378,11 +461,33 @@ mod tests {
                 commit_ts: None,
                 write_type: WriteType::Rollback,
             },
+            ChangeRow::Prewrite {
+                key: k1.clone(),
+                start_ts: 6.into(),
+                value: Some(b"v4".to_vec()),
+                lock_type: LockType::Put,
+                generation: 0,
+            },
+            ChangeRow::Commit {
+                key: k1.clone(),
+                start_ts: Some(6.into()),
+                commit_ts: Some(7.into()),
+                write_type: WriteType::Put,
+            },
+            ChangeRow::Prewrite {
+                key: k1.clone(),
+                start_ts: 7.into(),
+                value: Some(b"v5".to_vec()),
+                lock_type: LockType::Put,
+                generation: 0,
+            },
+            // Rollback of the txn@start_ts=7 will be missing as overlapped rollback is not
+            // hanlded.
         ];
         assert_eq!(rows, expected);
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let cm = ConcurrencyManager::new(42.into());
+        let cm = ConcurrencyManager::new_for_test(42.into());
         let mut txn = MvccTxn::new(10.into(), cm);
         let mut reader = SnapshotReader::new(10.into(), snapshot, true);
         prewrite(
@@ -399,20 +504,24 @@ mod tests {
                 need_old_value: false,
                 is_retry_request: false,
                 assertion_level: AssertionLevel::Off,
+                txn_source: 0,
             },
             Mutation::make_put(k1.clone(), b"v4".to_vec()),
             &None,
-            false,
+            SkipPessimisticCheck,
+            None,
         )
         .unwrap();
-        one_pc_commit_ts(true, &mut txn, 10.into(), &DummyLockManager);
+        one_pc_commit(true, &mut txn, 10.into());
         write(&engine, &Default::default(), txn.into_modifies());
         let one_pc_row = engine
             .take_last_modifies()
             .into_iter()
             .flat_map(|m| {
                 let reqs = m.into_iter().map(Into::into).collect();
-                ChangeLog::encode_rows(group_row_changes(reqs), true)
+                let (changes, has_ingest_sst) = group_row_changes(reqs);
+                assert_eq!(has_ingest_sst, false);
+                ChangeLog::encode_rows(changes, true)
             })
             .last()
             .unwrap();

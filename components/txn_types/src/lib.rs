@@ -6,22 +6,28 @@
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
+use std::io;
+
+use error_code::{self, ErrorCode, ErrorCodeExt};
+use kvproto::kvrpcpb;
+pub use lock::{
+    Lock, LockInfoExt, LockOrSharedLocks, LockType, PessimisticLock, SharedLocks, TxnLockRef,
+    check_ts_conflict, check_ts_conflict_for_replica_read, decode_lock_start_ts, decode_lock_type,
+    parse_lock,
+};
+use thiserror::Error;
+pub use timestamp::{TSO_PHYSICAL_SHIFT_BITS, TimeStamp, TsSet};
+pub use types::{
+    CommitRole, Key, KvPair, KvPairEntry, LastChange, Mutation, MutationType, OldValue, OldValues,
+    SHORT_VALUE_MAX_LEN, TxnExtra, TxnExtraScheduler, Value, ValueEntry, WriteBatchFlags,
+    insert_old_value_if_resolved, is_short_value,
+};
+pub use write::{Write, WriteRef, WriteType};
+
 mod lock;
 mod timestamp;
 mod types;
 mod write;
-
-use std::io;
-
-use error_code::{self, ErrorCode, ErrorCodeExt};
-pub use lock::{Lock, LockType, PessimisticLock};
-use thiserror::Error;
-pub use timestamp::{TimeStamp, TsSet};
-pub use types::{
-    is_short_value, Key, KvPair, Mutation, MutationType, OldValue, OldValues, TxnExtra,
-    TxnExtraScheduler, Value, WriteBatchFlags, SHORT_VALUE_MAX_LEN,
-};
-pub use write::{Write, WriteRef, WriteType};
 
 #[derive(Debug, Error)]
 pub enum ErrorInner {
@@ -36,9 +42,9 @@ pub enum ErrorInner {
     #[error("key is locked (backoff or cleanup) {0:?}")]
     KeyIsLocked(kvproto::kvrpcpb::LockInfo),
     #[error(
-        "write conflict, start_ts: {}, conflict_start_ts: {}, conflict_commit_ts: {}, key: {}, primary: {}",
+        "write conflict, start_ts: {}, conflict_start_ts: {}, conflict_commit_ts: {}, key: {}, primary: {}, reason: {:?}",
         .start_ts, .conflict_start_ts, .conflict_commit_ts,
-        log_wrappers::Value::key(.key), log_wrappers::Value::key(.primary)
+        log_wrappers::Value::key(.key), log_wrappers::Value::key(.primary), .reason
     )]
     WriteConflict {
         start_ts: TimeStamp,
@@ -46,7 +52,10 @@ pub enum ErrorInner {
         conflict_commit_ts: TimeStamp,
         key: Vec<u8>,
         primary: Vec<u8>,
+        reason: kvrpcpb::WriteConflictReason,
     },
+    #[error("invalid operation: {0}")]
+    InvalidOperation(String),
 }
 
 impl ErrorInner {
@@ -63,17 +72,24 @@ impl ErrorInner {
                 conflict_commit_ts,
                 key,
                 primary,
+                reason,
             } => Some(ErrorInner::WriteConflict {
                 start_ts: *start_ts,
                 conflict_start_ts: *conflict_start_ts,
                 conflict_commit_ts: *conflict_commit_ts,
                 key: key.to_owned(),
                 primary: primary.to_owned(),
+                reason: reason.to_owned(),
             }),
+            ErrorInner::InvalidOperation(reason) => {
+                Some(ErrorInner::InvalidOperation(reason.clone()))
+            }
         }
     }
 }
 
+pub static ENABLE_DUP_KEY_DEBUG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct Error(#[from] pub Box<ErrorInner>);
@@ -110,6 +126,11 @@ impl ErrorCodeExt for Error {
             ErrorInner::BadFormatWrite => error_code::storage::BAD_FORMAT_WRITE,
             ErrorInner::KeyIsLocked(_) => error_code::storage::KEY_IS_LOCKED,
             ErrorInner::WriteConflict { .. } => error_code::storage::WRITE_CONFLICT,
+            ErrorInner::InvalidOperation(_) => {
+                // This error is caused by misuse of internal API and should be
+                // handled internally.
+                error_code::storage::UNKNOWN
+            }
         }
     }
 }

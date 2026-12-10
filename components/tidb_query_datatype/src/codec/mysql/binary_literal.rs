@@ -2,11 +2,12 @@
 
 use std::{
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
+    fmt,
     string::ToString,
 };
 
 use crate::{
-    codec::{error::Error, Result},
+    codec::{Result, error::Error},
     expr::EvalContext,
 };
 
@@ -44,9 +45,10 @@ pub fn to_uint(ctx: &mut EvalContext, bytes: &[u8]) -> Result<u64> {
 }
 
 impl BinaryLiteral {
-    /// from_u64 creates a new BinaryLiteral instance by the given uint value in BigEndian.
-    /// byte size will be used as the length of the new BinaryLiteral, with leading bytes filled to zero.
-    /// If byte size is -1, the leading zeros in new BinaryLiteral will be trimmed.
+    /// from_u64 creates a new BinaryLiteral instance by the given uint value in
+    /// BigEndian. byte size will be used as the length of the new
+    /// BinaryLiteral, with leading bytes filled to zero. If byte size is -1,
+    /// the leading zeros in new BinaryLiteral will be trimmed.
     pub fn from_u64(val: u64, byte_size: isize) -> Result<Self> {
         if byte_size != -1 && !(1..=8).contains(&byte_size) {
             return Err(box_err!("invalid byte size: {}", byte_size));
@@ -75,7 +77,7 @@ impl BinaryLiteral {
             // format is x'val' or X'val'
             let trimed = s[1..].trim_start_matches('\'');
             let trimed = trimed.trim_end_matches('\'');
-            if trimed.len() % 2 != 0 {
+            if !trimed.len().is_multiple_of(2) {
                 return Err(box_err!(
                     "invalid hexadecimal format, must even numbers, but {}",
                     s.len()
@@ -170,12 +172,12 @@ impl BinaryLiteral {
     }
 }
 
-impl ToString for BinaryLiteral {
-    fn to_string(&self) -> String {
+impl fmt::Display for BinaryLiteral {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_empty() {
-            return String::new();
+            return Ok(());
         }
-        format!("0x{}", hex::encode(self.0.as_slice()))
+        write!(f, "0x{}", hex::encode(self.0.as_slice()))
     }
 }
 
@@ -276,7 +278,7 @@ mod tests {
         }
 
         let lit = BinaryLiteral::from_u64(100, -2);
-        assert!(lit.is_err());
+        lit.unwrap_err();
     }
 
     #[test]
@@ -462,12 +464,10 @@ mod tests {
         let mut ctx = EvalContext::default();
         for (s, expected, err) in cs {
             if err {
-                assert!(
-                    BinaryLiteral::from_hex_str(s)
-                        .unwrap()
-                        .to_uint(&mut ctx)
-                        .is_err()
-                );
+                BinaryLiteral::from_hex_str(s)
+                    .unwrap()
+                    .to_uint(&mut ctx)
+                    .unwrap_err();
             } else {
                 let lit = BinaryLiteral::from_hex_str(s).unwrap();
                 assert_eq!(lit.to_uint(&mut ctx).unwrap(), expected)

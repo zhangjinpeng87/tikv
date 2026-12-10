@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use futures::{
-    channel::mpsc::{channel, Sender},
     SinkExt, StreamExt,
+    channel::mpsc::{Sender, channel},
 };
 use grpcio::{RpcContext, ServerStreamingSink, WriteFlags};
 use kvproto::{
@@ -15,15 +15,16 @@ use tikv_util::{info, warn};
 
 use super::DataSinkRegHandle;
 use crate::{
+    DataSink,
     error::Result,
     metrics::{IGNORED_DATA_COUNTER, REPORT_DATA_COUNTER, REPORT_DURATION_HISTOGRAM},
-    DataSink,
 };
 
 /// `PubSubService` implements [ResourceMeteringPubSub].
 ///
-/// If a client subscribes to resource metering records, the `PubSubService` is responsible for
-/// registering them to the reporter. Then the reporter sends data to the client periodically.
+/// If a client subscribes to resource metering records, the `PubSubService` is
+/// responsible for registering them to the reporter. Then the reporter sends
+/// data to the client periodically.
 ///
 /// [ResourceMeteringPubSub]: kvproto::resource_usage_agent_grpc::ResourceMeteringPubSub
 #[derive(Clone)]

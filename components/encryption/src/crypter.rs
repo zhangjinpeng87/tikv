@@ -1,38 +1,17 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt::{self, Debug, Formatter};
+
 use byteorder::{BigEndian, ByteOrder};
-use derive_more::Deref;
-use engine_traits::EncryptionMethod as DBEncryptionMethod;
+use cloud::kms::PlainKey;
 use kvproto::encryptionpb::EncryptionMethod;
-use openssl::symm::{self, Cipher as OCipher};
-use rand::{rngs::OsRng, RngCore};
-use tikv_util::{box_err, impl_display_as_debug};
+use openssl::{
+    rand,
+    symm::{self, Cipher as OCipher},
+};
+use tikv_util::box_err;
 
 use crate::{Error, Result};
-
-pub fn encryption_method_to_db_encryption_method(method: EncryptionMethod) -> DBEncryptionMethod {
-    match method {
-        EncryptionMethod::Plaintext => DBEncryptionMethod::Plaintext,
-        EncryptionMethod::Aes128Ctr => DBEncryptionMethod::Aes128Ctr,
-        EncryptionMethod::Aes192Ctr => DBEncryptionMethod::Aes192Ctr,
-        EncryptionMethod::Aes256Ctr => DBEncryptionMethod::Aes256Ctr,
-        EncryptionMethod::Unknown => DBEncryptionMethod::Unknown,
-    }
-}
-
-pub fn encryption_method_from_db_encryption_method(method: DBEncryptionMethod) -> EncryptionMethod {
-    match method {
-        DBEncryptionMethod::Plaintext => EncryptionMethod::Plaintext,
-        DBEncryptionMethod::Aes128Ctr => EncryptionMethod::Aes128Ctr,
-        DBEncryptionMethod::Aes192Ctr => EncryptionMethod::Aes192Ctr,
-        DBEncryptionMethod::Aes256Ctr => EncryptionMethod::Aes256Ctr,
-        DBEncryptionMethod::Unknown => EncryptionMethod::Unknown,
-    }
-}
-
-pub fn compat(method: EncryptionMethod) -> EncryptionMethod {
-    method
-}
 
 pub fn get_method_key_length(method: EncryptionMethod) -> usize {
     match method {
@@ -40,7 +19,42 @@ pub fn get_method_key_length(method: EncryptionMethod) -> usize {
         EncryptionMethod::Aes128Ctr => 16,
         EncryptionMethod::Aes192Ctr => 24,
         EncryptionMethod::Aes256Ctr => 32,
+        EncryptionMethod::Sm4Ctr => 16,
         unknown => panic!("bad EncryptionMethod {:?}", unknown),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct FileEncryptionInfo {
+    pub method: EncryptionMethod,
+    pub key: Vec<u8>,
+    pub iv: Vec<u8>,
+}
+impl Default for FileEncryptionInfo {
+    fn default() -> Self {
+        FileEncryptionInfo {
+            method: EncryptionMethod::Unknown,
+            key: vec![],
+            iv: vec![],
+        }
+    }
+}
+
+impl Debug for FileEncryptionInfo {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "FileEncryptionInfo [method={:?}, key=...<{} bytes>, iv=...<{} bytes>]",
+            self.method,
+            self.key.len(),
+            self.iv.len()
+        )
+    }
+}
+
+impl FileEncryptionInfo {
+    pub fn is_empty(&self) -> bool {
+        self.key.is_empty() && self.iv.is_empty()
     }
 }
 
@@ -53,21 +67,22 @@ const CTR_IV_16: usize = 16;
 pub enum Iv {
     Gcm([u8; GCM_IV_12]),
     Ctr([u8; CTR_IV_16]),
+    Empty,
 }
 
 impl Iv {
     /// Generate a random IV for AES-GCM.
-    pub fn new_gcm() -> Iv {
+    pub fn new_gcm() -> Result<Iv> {
         let mut iv = [0u8; GCM_IV_12];
-        OsRng.fill_bytes(&mut iv);
-        Iv::Gcm(iv)
+        rand::rand_bytes(&mut iv)?;
+        Ok(Iv::Gcm(iv))
     }
 
     /// Generate a random IV for AES-CTR.
-    pub fn new_ctr() -> Iv {
+    pub fn new_ctr() -> Result<Iv> {
         let mut iv = [0u8; CTR_IV_16];
-        OsRng.fill_bytes(&mut iv);
-        Iv::Ctr(iv)
+        rand::rand_bytes(&mut iv)?;
+        Ok(Iv::Ctr(iv))
     }
 
     pub fn from_slice(src: &[u8]) -> Result<Iv> {
@@ -91,6 +106,7 @@ impl Iv {
         match self {
             Iv::Ctr(iv) => iv,
             Iv::Gcm(iv) => iv,
+            Iv::Empty => &[],
         }
     }
 
@@ -102,6 +118,7 @@ impl Iv {
                 Ok(())
             }
             Iv::Gcm(_) => Err(box_err!("offset addition is not supported for GCM mode")),
+            Iv::Empty => Err(box_err!("empty Iv")),
         }
     }
 }
@@ -145,9 +162,9 @@ impl<'k> AesGcmCrypter<'k> {
         let mut tag = AesGcmTag([0u8; GCM_TAG_LEN]);
         let ciphertext = symm::encrypt_aead(
             cipher,
-            &self.key.0,
+            self.key.as_slice(),
             Some(self.iv.as_slice()),
-            &[], /* AAD */
+            &[], // AAD
             pt,
             &mut tag.0,
         )?;
@@ -158,9 +175,9 @@ impl<'k> AesGcmCrypter<'k> {
         let cipher = OCipher::aes_256_gcm();
         let plaintext = symm::decrypt_aead(
             cipher,
-            &self.key.0,
+            self.key.as_slice(),
             Some(self.iv.as_slice()),
-            &[], /* AAD */
+            &[], // AAD
             ct,
             &tag.0,
         )?;
@@ -185,38 +202,9 @@ pub fn verify_encryption_config(method: EncryptionMethod, key: &[u8]) -> Result<
     Ok(())
 }
 
-// PlainKey is a newtype used to mark a vector a plaintext key.
-// It requires the vec to be a valid AesGcmCrypter key.
-#[derive(Deref)]
-pub struct PlainKey(Vec<u8>);
-
-impl PlainKey {
-    pub fn new(key: Vec<u8>) -> Result<Self> {
-        if key.len() != AesGcmCrypter::KEY_LEN {
-            return Err(box_err!(
-                "encryption method and key length mismatch, expect {} get {}",
-                AesGcmCrypter::KEY_LEN,
-                key.len()
-            ));
-        }
-        Ok(Self(key))
-    }
-}
-
-// Don't expose the key in a debug print
-impl std::fmt::Debug for PlainKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PlainKey")
-            .field(&"REDACTED".to_string())
-            .finish()
-    }
-}
-
-// Don't expose the key in a display print
-impl_display_as_debug!(PlainKey);
-
 #[cfg(test)]
 mod tests {
+    use cloud::kms::CryptographyType;
     use hex::FromHex;
 
     use super::*;
@@ -226,9 +214,9 @@ mod tests {
         let mut ivs = Vec::with_capacity(100);
         for c in 0..100 {
             if c % 2 == 0 {
-                ivs.push(Iv::new_ctr());
+                ivs.push(Iv::new_ctr().unwrap());
             } else {
-                ivs.push(Iv::new_gcm());
+                ivs.push(Iv::new_gcm().unwrap());
             }
         }
         ivs.dedup_by(|a, b| a.as_slice() == b.as_slice());
@@ -266,14 +254,14 @@ mod tests {
 
         let pt = Vec::from_hex(pt).unwrap();
         let ct = Vec::from_hex(ct).unwrap();
-        let key = PlainKey::new(Vec::from_hex(key).unwrap()).unwrap();
+        let key = PlainKey::new(Vec::from_hex(key).unwrap(), CryptographyType::AesGcm256).unwrap();
         let iv = Iv::from_slice(Vec::from_hex(iv).unwrap().as_slice()).unwrap();
         let tag = Vec::from_hex(tag).unwrap();
 
         let crypter = AesGcmCrypter::new(&key, iv);
         let (ciphertext, gcm_tag) = crypter.encrypt(&pt).unwrap();
         assert_eq!(ciphertext, ct, "{}", hex::encode(&ciphertext));
-        assert_eq!(gcm_tag.0.to_vec(), tag, "{}", hex::encode(&gcm_tag.0));
+        assert_eq!(gcm_tag.0.to_vec(), tag, "{}", hex::encode(gcm_tag.0));
         let plaintext = crypter.decrypt(&ct, gcm_tag).unwrap();
         assert_eq!(plaintext, pt, "{}", hex::encode(&plaintext));
 

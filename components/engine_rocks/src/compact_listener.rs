@@ -7,6 +7,7 @@ use std::{
         Bound::{Excluded, Included, Unbounded},
     },
     path::Path,
+    sync::Arc,
 };
 
 use collections::hash_set_with_capacity;
@@ -16,10 +17,7 @@ use rocksdb::{
 };
 use tikv_util::warn;
 
-use crate::{
-    properties::{RangeProperties, UserCollectedPropertiesDecoder},
-    raw::EventListener,
-};
+use crate::properties::{RangeProperties, UserCollectedPropertiesDecoder};
 
 pub struct RocksCompactionJobInfo<'a>(&'a RawCompactionJobInfo);
 
@@ -139,12 +137,13 @@ impl RocksCompactedEvent {
 }
 
 impl CompactedEvent for RocksCompactedEvent {
+    fn get_key_range(&self) -> (Vec<u8>, Vec<u8>) {
+        (self.start_key.clone(), self.end_key.clone())
+    }
+
     fn total_bytes_declined(&self) -> u64 {
-        if self.total_input_bytes > self.total_output_bytes {
-            self.total_input_bytes - self.total_output_bytes
-        } else {
-            0
-        }
+        self.total_input_bytes
+            .saturating_sub(self.total_output_bytes)
     }
 
     fn is_size_declining_trivial(&self, split_check_diff: u64) -> bool {
@@ -199,37 +198,46 @@ impl CompactedEvent for RocksCompactedEvent {
     }
 
     fn cf(&self) -> &str {
-        &*self.cf
+        &self.cf
     }
 }
 
 pub type Filter = fn(&RocksCompactionJobInfo<'_>) -> bool;
 
+/// The trait for sending RocksCompactedEvent event
+/// This is to workaround Box<dyn Fn> cannot be cloned
+pub trait CompactedEventSender {
+    fn send(&self, event: RocksCompactedEvent);
+}
+
 pub struct CompactionListener {
-    ch: Box<dyn Fn(RocksCompactedEvent) + Send + Sync>,
+    event_sender: Arc<dyn CompactedEventSender + Send + Sync>,
     filter: Option<Filter>,
 }
 
 impl CompactionListener {
     pub fn new(
-        ch: Box<dyn Fn(RocksCompactedEvent) + Send + Sync>,
+        event_sender: Arc<dyn CompactedEventSender + Send + Sync>,
         filter: Option<Filter>,
     ) -> CompactionListener {
-        CompactionListener { ch, filter }
+        CompactionListener {
+            event_sender,
+            filter,
+        }
     }
 }
 
-impl EventListener for CompactionListener {
+impl rocksdb::EventListener for CompactionListener {
     fn on_compaction_completed(&self, info: &RawCompactionJobInfo) {
         let info = &RocksCompactionJobInfo::from_raw(info);
         if info.status().is_err() {
             return;
         }
 
-        if let Some(ref f) = self.filter {
-            if !f(info) {
-                return;
-            }
+        if let Some(ref f) = self.filter
+            && !f(info)
+        {
+            return;
         }
 
         let mut input_files = hash_set_with_capacity(info.input_file_count());
@@ -288,7 +296,7 @@ impl EventListener for CompactionListener {
             return;
         }
 
-        (self.ch)(RocksCompactedEvent::new(
+        self.event_sender.send(RocksCompactedEvent::new(
             info,
             smallest_key.unwrap(),
             largest_key.unwrap(),

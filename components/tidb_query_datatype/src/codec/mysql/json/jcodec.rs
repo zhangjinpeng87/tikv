@@ -4,10 +4,13 @@ use std::{collections::BTreeMap, convert::TryInto, f64, str};
 
 use codec::{number::NumberCodec, prelude::*};
 
-use super::{constants::*, Json, JsonRef, JsonType};
-use crate::codec::{Error, Result};
+use super::{Json, JsonRef, JsonType, constants::*};
+use crate::{
+    FieldTypeTp,
+    codec::{Error, Result},
+};
 
-impl<'a> JsonRef<'a> {
+impl JsonRef<'_> {
     fn encoded_len(&self) -> usize {
         match self.type_code {
             // Literal is encoded inline with value-entry, so nothing will be
@@ -25,9 +28,9 @@ pub trait JsonEncoder: NumberEncoder {
     }
 
     // See `appendBinaryObject` in TiDB `types/json/binary.go`
-    fn write_json_obj_from_keys_values<'a>(
+    fn write_json_obj_from_keys_values(
         &mut self,
-        mut entries: Vec<(&[u8], JsonRef<'a>)>,
+        mut entries: Vec<(&[u8], JsonRef<'_>)>,
     ) -> Result<()> {
         entries.sort_by(|a, b| a.0.cmp(b.0));
         // object: element-count size key-entry* value-entry* key* value*
@@ -119,7 +122,7 @@ pub trait JsonEncoder: NumberEncoder {
     }
 
     // See `appendBinaryArray` in TiDB `types/json/binary.go`
-    fn write_json_ref_array<'a>(&mut self, data: &[JsonRef<'a>]) -> Result<()> {
+    fn write_json_ref_array(&mut self, data: &[JsonRef<'_>]) -> Result<()> {
         let element_count = data.len();
         let value_entries_len = VALUE_ENTRY_LEN * element_count;
         let values_len = data.iter().fold(0, |acc, v| acc + v.encoded_len());
@@ -164,7 +167,7 @@ pub trait JsonEncoder: NumberEncoder {
     }
 
     // See `appendBinaryValElem` in TiDB `types/json/binary.go`
-    fn write_value_entry<'a>(&mut self, value_offset: &mut u32, v: &JsonRef<'a>) -> Result<()> {
+    fn write_value_entry(&mut self, value_offset: &mut u32, v: &JsonRef<'_>) -> Result<()> {
         let tp = v.get_type();
         self.write_u8(tp as u8)?;
         match tp {
@@ -211,6 +214,14 @@ pub trait JsonEncoder: NumberEncoder {
         self.write_bytes(bytes)?;
         Ok(())
     }
+
+    fn write_json_opaque(&mut self, typ: FieldTypeTp, bytes: &[u8]) -> Result<()> {
+        self.write_u8(typ.to_u8().unwrap())?;
+        let bytes_len = bytes.len() as u64;
+        self.write_var_u64(bytes_len)?;
+        self.write_bytes(bytes)?;
+        Ok(())
+    }
 }
 
 pub trait JsonDatumPayloadChunkEncoder: BufferWriter {
@@ -243,6 +254,16 @@ pub trait JsonDecoder: NumberDecoder {
             }
             JsonType::I64 | JsonType::U64 | JsonType::Double => self.read_bytes(NUMBER_LEN)?,
             JsonType::Literal => self.read_bytes(LITERAL_LEN)?,
+            JsonType::Opaque => {
+                let value = self.bytes();
+                // the first byte of opaque stores the MySQL type code
+                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(&value[1..])?;
+                self.read_bytes(opaque_bytes_len as usize + len_len + 1)?
+            }
+            JsonType::Date | JsonType::Datetime | JsonType::Timestamp => {
+                self.read_bytes(TIME_LEN)?
+            }
+            JsonType::Time => self.read_bytes(DURATION_LEN)?,
         };
         Ok(Json::new(tp, Vec::from(value)))
     }

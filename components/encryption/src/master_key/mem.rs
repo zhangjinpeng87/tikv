@@ -1,10 +1,11 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
+use cloud::kms::{CryptographyType, PlainKey};
 use kvproto::encryptionpb::EncryptedContent;
 use tikv_util::box_err;
 
 use super::metadata::*;
-use crate::{crypter::*, AesGcmCrypter, Error, Iv, Result};
+use crate::{AesGcmCrypter, Error, Iv, Result, crypter::*, errors::cloud_convert_error};
 
 /// An in-memory backend, it saves master key in memory.
 #[derive(Debug)]
@@ -15,7 +16,8 @@ pub(crate) struct MemAesGcmBackend {
 impl MemAesGcmBackend {
     pub fn new(key: Vec<u8>) -> Result<MemAesGcmBackend> {
         Ok(MemAesGcmBackend {
-            key: PlainKey::new(key)?,
+            key: PlainKey::new(key, CryptographyType::AesGcm256)
+                .map_err(cloud_convert_error("new AWS KMS".to_owned()))?,
         })
     }
 
@@ -38,24 +40,25 @@ impl MemAesGcmBackend {
         Ok(content)
     }
 
-    // On decrypt failure, the rule is to return WrongMasterKey error in case it is possible that
-    // a wrong master key has been used, or other error otherwise.
+    // On decrypt failure, the rule is to return WrongMasterKey error in case it is
+    // possible that a wrong master key has been used, or other error otherwise.
     pub fn decrypt_content(&self, content: &EncryptedContent) -> Result<Vec<u8>> {
         let method = content
             .get_metadata()
             .get(MetadataKey::Method.as_str())
             .ok_or_else(|| {
-                // Missing method in metadata. The metadata of the encrypted content is invalid or
-                // corrupted.
+                // Missing method in metadata. The metadata of the encrypted content is invalid
+                // or corrupted.
                 Error::Other(box_err!(
                     "metadata {} not found",
                     MetadataKey::Method.as_str()
                 ))
             })?;
         if method.as_slice() != MetadataMethod::Aes256Gcm.as_slice() {
-            // Currently we only support aes256-gcm. A different method could mean the encrypted
-            // content is written by a future version of TiKV, and we don't know how to handle it.
-            // Fail immediately instead of fallback to previous key.
+            // Currently we only support aes256-gcm. A different method could mean the
+            // encrypted content is written by a future version of TiKV, and we
+            // don't know how to handle it. Fail immediately instead of fallback
+            // to previous key.
             return Err(Error::Other(box_err!(
                 "encryption method mismatch, expected {:?} vs actual {:?}",
                 MetadataMethod::Aes256Gcm.as_slice(),
@@ -75,7 +78,8 @@ impl MemAesGcmBackend {
             .get_metadata()
             .get(MetadataKey::AesGcmTag.as_str())
             .ok_or_else(|| {
-                // Tag is missing. The metadata of the encrypted content is invalid or corrupted.
+                // Tag is missing. The metadata of the encrypted content is invalid or
+                // corrupted.
                 Error::Other(box_err!("gcm tag not found"))
             })?;
         let gcm_tag = AesGcmTag::from(tag.as_slice());
@@ -94,7 +98,6 @@ impl MemAesGcmBackend {
 #[cfg(test)]
 mod tests {
     use hex::FromHex;
-    use matches::assert_matches;
 
     use super::*;
 
@@ -124,7 +127,9 @@ mod tests {
             .unwrap();
 
         let backend = MemAesGcmBackend::new(key).unwrap();
-        let encrypted_content = backend.encrypt_content(&pt, Iv::new_gcm()).unwrap();
+        let encrypted_content = backend
+            .encrypt_content(&pt, Iv::new_gcm().unwrap())
+            .unwrap();
         let plaintext = backend.decrypt_content(&encrypted_content).unwrap();
         assert_eq!(plaintext, pt);
 
@@ -133,12 +138,12 @@ mod tests {
         encrypted_content_missing_method
             .mut_metadata()
             .remove(MetadataKey::Method.as_str());
-        assert_matches!(
+        assert!(matches!(
             backend
                 .decrypt_content(&encrypted_content_missing_method)
                 .unwrap_err(),
             Error::Other(_)
-        );
+        ));
 
         // Must fail if method is not aes256-gcm.
         let mut encrypted_content_invalid_method = encrypted_content.clone();
@@ -148,24 +153,24 @@ mod tests {
             .get_mut(MetadataKey::Method.as_str())
             .unwrap()
             .append(&mut invalid_suffix);
-        assert_matches!(
+        assert!(matches!(
             backend
                 .decrypt_content(&encrypted_content_invalid_method)
                 .unwrap_err(),
             Error::Other(_)
-        );
+        ));
 
         // Must fail if tag not found.
         let mut encrypted_content_missing_tag = encrypted_content.clone();
         encrypted_content_missing_tag
             .mut_metadata()
             .remove(MetadataKey::AesGcmTag.as_str());
-        assert_matches!(
+        assert!(matches!(
             backend
                 .decrypt_content(&encrypted_content_missing_tag)
                 .unwrap_err(),
             Error::Other(_)
-        );
+        ));
 
         // Must fail with WrongMasterKey error due to mismatched tag.
         let mut encrypted_content_mismatch_tag = encrypted_content;
@@ -173,11 +178,11 @@ mod tests {
             .mut_metadata()
             .get_mut(MetadataKey::AesGcmTag.as_str())
             .unwrap()[0] ^= 0b11111111u8;
-        assert_matches!(
+        assert!(matches!(
             backend
                 .decrypt_content(&encrypted_content_mismatch_tag)
                 .unwrap_err(),
             Error::WrongMasterKey(_)
-        );
+        ));
     }
 }

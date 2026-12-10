@@ -4,19 +4,27 @@
 
 use std::{path::Path, process};
 
-use clap::{crate_authors, App, Arg};
+use clap::{App, Arg, crate_authors};
+use crypto::fips;
+use serde_json::{Map, Value};
 use server::setup::{ensure_no_unrecognized_config, validate_and_persist_config};
-use tikv::config::TiKvConfig;
+use tikv::{
+    config::{TikvConfig, to_flatten_config_info},
+    storage::config::EngineType,
+};
 
 fn main() {
+    // OpenSSL FIPS mode should be enabled at the very start.
+    fips::maybe_enable();
+
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
     let version_info = tikv::tikv_version_info(build_timestamp);
 
     let matches = App::new("TiKV")
         .about("A distributed transactional key-value database powered by Rust and Raft")
         .author(crate_authors!())
-        .version(version_info.as_ref())
-        .long_version(version_info.as_ref())
+        .version::<&str>(version_info.as_ref())
+        .long_version::<&str>(version_info.as_ref())
         .arg(
             Arg::with_name("config")
                 .short("C")
@@ -31,6 +39,15 @@ fn main() {
                 .long("config-check")
                 .takes_value(false)
                 .help("Check config file validity and exit"),
+        )
+        .arg(
+            Arg::with_name("config-info")
+                .required(false)
+                .long("config-info")
+                .takes_value(true)
+                .value_name("FORMAT")
+                .possible_values(&["json"])
+                .help("print configuration information with specified format")
         )
         .arg(
             Arg::with_name("log-level")
@@ -147,7 +164,7 @@ fn main() {
         .get_matches();
 
     if matches.is_present("print-sample-config") {
-        let config = TiKvConfig::default();
+        let config = TikvConfig::default();
         println!("{}", toml::to_string_pretty(&config).unwrap());
         process::exit(0);
     }
@@ -157,9 +174,9 @@ fn main() {
 
     let mut config = matches
         .value_of_os("config")
-        .map_or_else(TiKvConfig::default, |path| {
+        .map_or_else(TikvConfig::default, |path| {
             let path = Path::new(path);
-            TiKvConfig::from_file(
+            TikvConfig::from_file(
                 path,
                 if is_config_check {
                     Some(&mut unrecognized_keys)
@@ -186,5 +203,52 @@ fn main() {
         process::exit(0)
     }
 
-    server::server::run_tikv(config);
+    let is_config_info = matches.is_present("config-info");
+    if is_config_info {
+        let config_infos = to_flatten_config_info(&config);
+        let mut result = Map::new();
+        result.insert("Component".into(), "TiKV Server".into());
+        result.insert("Version".into(), tikv::tikv_build_version().into());
+        result.insert("Parameters".into(), Value::Array(config_infos));
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        process::exit(0);
+    }
+
+    // engine config needs to be validated
+    // so that it can adjust the engine type before too late
+    if let Err(e) = config.storage.validate_engine_type() {
+        println!("invalid storage.engine configuration: {}", e);
+        process::exit(1)
+    }
+
+    // Initialize the async-backtrace.
+    #[cfg(feature = "trace-async-tasks")]
+    {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_active_tree::layer::global().clone())
+            .init();
+    }
+
+    // Sets the global logger ASAP.
+    // It is okay to use the config w/o `validate()`,
+    // because `initial_logger()` handles various conditions.
+    server::setup::initial_logger(&config);
+
+    // Print version information.
+    tikv::log_tikv_info(build_timestamp);
+
+    // Print OpenSSL FIPS mode status.
+    fips::log_status();
+
+    // Init memory related settings.
+    config.memory.init();
+
+    let (service_event_tx, service_event_rx) = tikv_util::mpsc::unbounded(); // pipe for controling service
+    match config.storage.engine {
+        EngineType::RaftKv => server::server::run_tikv(config, service_event_tx, service_event_rx),
+        EngineType::RaftKv2 => {
+            server::server2::run_tikv(config, service_event_tx, service_event_rx)
+        }
+    }
 }

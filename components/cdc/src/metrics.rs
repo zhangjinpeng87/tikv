@@ -8,9 +8,9 @@ use prometheus::*;
 use prometheus_static_metric::*;
 use tikv::storage::Statistics;
 
-/// Installing a new capture contains 2 phases, one for incremental scanning and one for
-/// fetching delta changes from raftstore. They can share some similar metrics, in which
-/// case we can use this tag to distinct them.
+/// Installing a new capture contains 2 phases, one for incremental scanning and
+/// one for fetching delta changes from raftstore. They can share some similar
+/// metrics, in which case we can use this tag to distinct them.
 pub const TAG_DELTA_CHANGE: &str = "delta_change";
 pub const TAG_INCREMENTAL_SCAN: &str = "incremental_scan";
 
@@ -88,11 +88,31 @@ lazy_static! {
         exponential_buckets(0.005, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref CDC_SCAN_SINK_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_cdc_scan_sink_duration_seconds",
+        "Bucketed histogram of cdc async scan sink time duration",
+    )
+    .unwrap();
+    pub static ref CDC_SCAN_LONG_DURATION_REGIONS : IntGauge = register_int_gauge!(
+        "tikv_cdc_scan_long_duration_region",
+        "The number of regions that take a long time to scan"
+    ).unwrap();
     pub static ref CDC_SCAN_BYTES: IntCounter = register_int_counter!(
         "tikv_cdc_scan_bytes_total",
         "Total fetched bytes of CDC incremental scan"
     )
     .unwrap();
+
+    pub static ref CDC_CONNECTION_COUNT: IntGauge = register_int_gauge!(
+        "tikv_cdc_grpc_connection_count",
+        "Total number of established grpc connections"
+    ).unwrap();
+
+    pub static ref CDC_DROP_TXN_EXTRA_TASKS_COUNT:IntCounter = register_int_counter!(
+        "tikv_cdc_drop_txn_extra_task_count",
+        "Total count of dropped txn extra tasks"
+    ).unwrap();
+
     pub static ref CDC_SCAN_TASKS: IntGaugeVec = register_int_gauge_vec!(
         "tikv_cdc_scan_tasks",
         "Total number of CDC incremental scan tasks",
@@ -108,6 +128,10 @@ lazy_static! {
         "The region which has minimal resolved ts"
     )
     .unwrap();
+    pub static ref CDC_MIN_RESOLVED_TS_LAG: IntGauge = register_int_gauge!(
+        "tikv_cdc_min_resolved_ts_lag",
+        "The lag between the minimal resolved ts and the current ts"
+    ).unwrap();
     pub static ref CDC_MIN_RESOLVED_TS: IntGauge = register_int_gauge!(
         "tikv_cdc_min_resolved_ts",
         "The minimal resolved ts for current regions"
@@ -164,8 +188,10 @@ lazy_static! {
         "Count of old value cache accessing"
     )
     .unwrap();
-    pub static ref CDC_OLD_VALUE_CACHE_BYTES: IntGauge =
-        register_int_gauge!("tikv_cdc_old_value_cache_bytes", "Bytes of old value cache").unwrap();
+    pub static ref CDC_OLD_VALUE_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "tikv_cdc_old_value_cache_bytes",
+        "Estimated retained bytes of old value cache"
+    ).unwrap();
     pub static ref CDC_OLD_VALUE_CACHE_MEMORY_QUOTA: IntGauge =
         register_int_gauge!("tikv_cdc_old_value_cache_memory_quota", "Memory quota in bytes of old value cache").unwrap();
     pub static ref CDC_OLD_VALUE_SCAN_DETAILS: IntCounterVec = register_int_counter_vec!(
@@ -201,8 +227,27 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CDC_RAW_OUTLIER_RESOLVED_TS_GAP: Histogram = register_histogram!(
+        "tikv_cdc_raw_outlier_resolved_ts_gap_seconds",
+        "Bucketed histogram of the gap between cdc raw outlier resolver_ts and current tso",
+        exponential_buckets(1.0, 2.0, 15).unwrap() // outlier threshold is 60s by default.
+    )
+    .unwrap();
+
     pub static ref CDC_ROCKSDB_PERF_COUNTER_STATIC: PerfCounter =
         auto_flush_from!(CDC_ROCKSDB_PERF_COUNTER, PerfCounter);
+
+    pub static ref CDC_EVENTS_PENDING_DURATION: Histogram = register_histogram!(
+        "tikv_cdc_events_pending_duration",
+        "Pending duration for all events",
+        exponential_buckets(0.01, 2.0, 17).unwrap(),
+    )
+    .unwrap();
+
+    pub static ref CDC_ABORTED_CONNECTIONS: IntCounter = register_int_counter!(
+        "tikv_cdc_aborted_connections",
+        "Total number of aborted connections"
+    ).unwrap();
 }
 
 thread_local! {

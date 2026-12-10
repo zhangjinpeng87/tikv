@@ -15,8 +15,8 @@ use codec::prelude::*;
 use num::Unsigned;
 
 use crate::codec::{
-    data_type::{Bytes, BytesGuard, BytesRef, BytesWriter},
     Result,
+    data_type::{Bytes, BytesGuard, BytesRef, BytesWriter},
 };
 
 #[macro_export]
@@ -32,13 +32,43 @@ macro_rules! match_template_collator {
                 Utf8Mb4BinNoPadding => CollatorUtf8Mb4BinNoPadding,
                 Utf8Mb4GeneralCi => CollatorUtf8Mb4GeneralCi,
                 Utf8Mb4UnicodeCi => CollatorUtf8Mb4UnicodeCi,
+                Utf8Mb40900AiCi => CollatorUtf8Mb40900AiCi,
+                Utf8Mb40900Bin => CollatorUtf8Mb4BinNoPadding,
                 Latin1Bin => CollatorLatin1Bin,
                 GbkBin => CollatorGbkBin,
                 GbkChineseCi => CollatorGbkChineseCi,
+                Gb18030Bin => CollatorGb18030Bin,
+                Gb18030ChineseCi => CollatorGb18030ChineseCi,
             ],
             $($tail)*
          }
      }}
+}
+
+#[macro_export]
+macro_rules! match_template_multiple_collators {
+    ((), (), $($tail:tt)*) => {
+        $($tail)*
+    };
+    (($first:tt), ($match_exprs:tt), $($tail:tt)*) => {
+        match_template_multiple_collators! {
+            ($first,), ($match_exprs,), $($tail)*
+        }
+    };
+    (($first:tt, $($t:tt)*), ($first_match_expr:tt, $($match_exprs:tt)*), $($tail:tt)*) => {{
+        #[allow(unused_imports)]
+        use $crate::codec::collation::collator::*;
+
+        match_template_collator! {
+            $first, match $first_match_expr {
+                Collation::$first => {
+                    match_template_multiple_collators! {
+                        ($($t)*), ($($match_exprs)*), $($tail)*
+                    }
+                }
+            }
+        }
+    }};
 }
 
 #[macro_export]
@@ -49,10 +79,11 @@ macro_rules! match_template_charset {
 
          match_template::match_template! {
              $t = [
-                 UTF8 => EncodingUTF8,
-                 UTF8Mb4 => EncodingUTF8Mb4,
+                 Utf8 => EncodingUtf8,
+                 Utf8Mb4 => EncodingUtf8Mb4,
                  Latin1 => EncodingLatin1,
-                 GBK => EncodingGBK,
+                 Gbk => EncodingGbk,
+                 Gb18030 => EncodingGb18030,
                  Binary => EncodingBinary,
                  Ascii => EncodingAscii,
             ],
@@ -67,6 +98,19 @@ pub trait Charset {
     fn validate(bstr: &[u8]) -> Result<()>;
 
     fn decode_one(data: &[u8]) -> Option<(Self::Char, usize)>;
+
+    fn charset() -> crate::Charset;
+}
+
+/// How a collator implements LIKE pattern matching.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LikePatternMode {
+    /// Decode and match the target and pattern byte by byte.
+    Bytes,
+    /// Decode UTF-8 runes and compare their identity without collation weights.
+    BinaryRunes,
+    /// Decode characters and use the collator's LIKE equivalence relation.
+    CollatorDefined,
 }
 
 pub trait Collator: 'static + std::marker::Send + std::marker::Sync + std::fmt::Debug {
@@ -75,10 +119,19 @@ pub trait Collator: 'static + std::marker::Send + std::marker::Sync + std::fmt::
 
     const IS_CASE_INSENSITIVE: bool;
 
+    /// How LIKE patterns decode and compare the target and pattern.
+    const LIKE_PATTERN_MODE: LikePatternMode;
+
     /// Returns the weight of a given char. The chars that have equal
     /// weight are considered as the same char with this collation.
     /// See more on <http://www.unicode.org/reports/tr10/#Weight_Level_Defn>.
     fn char_weight(char: <Self::Charset as Charset>::Char) -> Self::Weight;
+
+    /// Compares two characters as literals in a LIKE pattern.
+    #[inline]
+    fn like_pattern_compare(a: &[u8], b: &[u8]) -> Result<bool> {
+        Ok(Self::sort_compare(a, b, true)? == Ordering::Equal)
+    }
 
     /// Writes the SortKey of `bstr` into `writer`.
     fn write_sort_key<W: BufferWriter>(writer: &mut W, bstr: &[u8]) -> Result<usize>;
@@ -91,7 +144,7 @@ pub trait Collator: 'static + std::marker::Send + std::marker::Sync + std::fmt::
     }
 
     /// Compares `a` and `b` based on their SortKey.
-    fn sort_compare(a: &[u8], b: &[u8]) -> Result<Ordering>;
+    fn sort_compare(a: &[u8], b: &[u8], force_no_pad: bool) -> Result<Ordering>;
 
     /// Hashes `bstr` based on its SortKey directly.
     ///
@@ -111,13 +164,13 @@ pub trait Encoding {
 
     #[inline]
     fn lower(s: &str, writer: BytesWriter) -> BytesGuard {
-        let res = s.chars().flat_map(char::to_lowercase);
+        let res = s.chars().flat_map(|ch| encoding::unicode_to_lower(ch));
         writer.write_from_char_iter(res)
     }
 
     #[inline]
     fn upper(s: &str, writer: BytesWriter) -> BytesGuard {
-        let res = s.chars().flat_map(char::to_uppercase);
+        let res = s.chars().flat_map(|ch| encoding::unicode_to_upper(ch));
         writer.write_from_char_iter(res)
     }
 }
@@ -149,8 +202,9 @@ where
     ///
     /// # Panic
     ///
-    /// The `Ord`, `Hash`, `PartialEq` and more implementations assume that the bytes are
-    /// valid for the certain collator. The violation will cause panic.
+    /// The `Ord`, `Hash`, `PartialEq` and more implementations assume that the
+    /// bytes are valid for the certain collator. The violation will cause
+    /// panic.
     #[inline]
     pub fn new_unchecked(inner: T) -> Self {
         Self {
@@ -163,7 +217,10 @@ where
     #[allow(clippy::transmute_ptr_to_ptr)]
     pub fn new_ref(inner: &T) -> Result<&Self> {
         C::Charset::validate(inner.as_ref())?;
-        Ok(unsafe { std::mem::transmute(inner) })
+        Ok(unsafe {
+            #[allow(clippy::missing_transmute_annotations)]
+            std::mem::transmute(inner)
+        })
     }
 
     #[inline]
@@ -172,7 +229,10 @@ where
         if let Some(inner) = inner {
             C::Charset::validate(inner.as_ref())?;
         }
-        Ok(unsafe { std::mem::transmute(inner) })
+        Ok(unsafe {
+            #[allow(clippy::missing_transmute_annotations)]
+            std::mem::transmute(inner)
+        })
     }
 
     #[inline]
@@ -207,7 +267,7 @@ where
 {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        C::sort_compare(self.inner.as_ref(), other.inner.as_ref()).unwrap()
+        C::sort_compare(self.inner.as_ref(), other.inner.as_ref(), false).unwrap()
             == std::cmp::Ordering::Equal
     }
 }
@@ -220,7 +280,7 @@ where
 {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        C::sort_compare(self.inner.as_ref(), other.inner.as_ref()).ok()
+        C::sort_compare(self.inner.as_ref(), other.inner.as_ref(), false).ok()
     }
 }
 
@@ -230,7 +290,7 @@ where
 {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        C::sort_compare(self.inner.as_ref(), other.inner.as_ref()).unwrap()
+        C::sort_compare(self.inner.as_ref(), other.inner.as_ref(), false).unwrap()
     }
 }
 

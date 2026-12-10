@@ -2,20 +2,26 @@
 
 use std::{
     marker::PhantomData,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{Arc, atomic::AtomicU64},
 };
 
 use api_version::{ApiV1, KvFormat};
 use collections::HashMap;
+use engine_traits::KvEngine;
 use futures::executor::block_on;
-use kvproto::kvrpcpb::{ChecksumAlgorithm, Context, GetRequest, KeyRange, LockInfo, RawGetRequest};
-use raftstore::{coprocessor::RegionInfoProvider, router::RaftStoreBlackHole};
+use kvproto::{
+    kvrpcpb::{ChecksumAlgorithm, Context, GetRequest, KeyRange, LockInfo, RawGetRequest},
+    metapb,
+};
+use raftstore::coprocessor::{
+    CoprocessorHost, RegionInfoProvider, region_info_accessor::MockRegionInfoProvider,
+};
 use tikv::{
     server::gc_worker::{AutoGcConfig, GcConfig, GcSafePointProvider, GcWorker},
     storage::{
-        config::Config, kv::RocksEngine, lock_manager::DummyLockManager, test_util::GetConsumer,
-        txn::commands, Engine, KvGetStatistics, PrewriteResult, Result, Storage, TestEngineBuilder,
-        TestStorageBuilder, TxnStatus,
+        Engine, KvGetStatistics, PrewriteResult, Result, Storage, TestEngineBuilder,
+        TestStorageBuilder, TxnStatus, config::Config, kv::RocksEngine,
+        lock_manager::MockLockManager, test_util::GetConsumer, txn::commands,
     },
 };
 use tikv_util::time::Instant;
@@ -78,16 +84,20 @@ impl<E: Engine, F: KvFormat> SyncTestStorageBuilder<E, F> {
         self
     }
 
-    pub fn build(mut self) -> Result<SyncTestStorage<E, F>> {
+    pub fn build(mut self, store_id: u64) -> Result<SyncTestStorage<E, F>> {
         let mut builder = TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(
             self.engine.clone(),
-            DummyLockManager,
+            MockLockManager::new(),
         );
         if let Some(config) = self.config.take() {
             builder = builder.config(config);
         }
         builder = builder.set_api_version(F::TAG);
-        SyncTestStorage::from_storage(builder.build()?, self.gc_config.unwrap_or_default())
+        SyncTestStorage::from_storage(
+            store_id,
+            builder.build()?,
+            self.gc_config.unwrap_or_default(),
+        )
     }
 }
 
@@ -96,8 +106,8 @@ impl<E: Engine, F: KvFormat> SyncTestStorageBuilder<E, F> {
 /// Only used for test purpose.
 #[derive(Clone)]
 pub struct SyncTestStorage<E: Engine, F: KvFormat> {
-    gc_worker: GcWorker<E, RaftStoreBlackHole>,
-    store: Storage<E, DummyLockManager, F>,
+    gc_worker: GcWorker<E>,
+    store: Storage<E, MockLockManager, F>,
 }
 
 /// SyncTestStorage for Api V1
@@ -106,34 +116,27 @@ pub type SyncTestStorageApiV1<E> = SyncTestStorage<E, ApiV1>;
 
 impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
     pub fn from_storage(
-        storage: Storage<E, DummyLockManager, F>,
+        store_id: u64,
+        storage: Storage<E, MockLockManager, F>,
         config: GcConfig,
     ) -> Result<Self> {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut gc_worker = GcWorker::new(
             storage.get_engine(),
-            RaftStoreBlackHole,
             tx,
             config,
             Default::default(),
+            Arc::new(MockRegionInfoProvider::new(Vec::new())),
         );
-        gc_worker.start()?;
+        let coprocessor = CoprocessorHost::default();
+        gc_worker.start(store_id, coprocessor)?;
         Ok(Self {
             gc_worker,
             store: storage,
         })
     }
 
-    pub fn start_auto_gc<S: GcSafePointProvider, R: RegionInfoProvider + Clone + 'static>(
-        &mut self,
-        cfg: AutoGcConfig<S, R>,
-    ) {
-        self.gc_worker
-            .start_auto_gc(cfg, Arc::new(AtomicU64::new(0)))
-            .unwrap();
-    }
-
-    pub fn get_storage(&self) -> Storage<E, DummyLockManager, F> {
+    pub fn get_storage(&self) -> Storage<E, MockLockManager, F> {
         self.store.clone()
     }
 
@@ -157,7 +160,18 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         keys: &[Key],
         start_ts: impl Into<TimeStamp>,
     ) -> Result<(Vec<Result<KvPair>>, KvGetStatistics)> {
-        block_on(self.store.batch_get(ctx, keys.to_owned(), start_ts.into()))
+        block_on(
+            self.store
+                .batch_get(ctx, keys.to_owned(), start_ts.into(), false),
+        )
+        .map(|(list, stats)| {
+            (
+                list.into_iter()
+                    .map(|r| r.map(|(key, entry)| (key, entry.value)))
+                    .collect(),
+                stats,
+            )
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -187,7 +201,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
                 .batch_get_command(requests, ids, trackers, p.clone(), Instant::now()),
         )?;
         let mut values = vec![];
-        for value in p.take_data().into_iter() {
+        for value in p.take_values().into_iter() {
             values.push(value?);
         }
         Ok(values)
@@ -257,7 +271,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         commit_ts: impl Into<TimeStamp>,
     ) -> Result<TxnStatus> {
         wait_op!(|cb| self.store.sched_txn_command(
-            commands::Commit::new(keys, start_ts.into(), commit_ts.into(), ctx),
+            commands::Commit::new(keys, start_ts.into(), commit_ts.into(), None, ctx),
             cb,
         ))
         .unwrap()
@@ -334,8 +348,13 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         .unwrap()
     }
 
-    pub fn gc(&self, _: Context, safe_point: impl Into<TimeStamp>) -> Result<()> {
-        wait_op!(|cb| self.gc_worker.gc(safe_point.into(), cb)).unwrap()
+    pub fn gc(
+        &self,
+        region: metapb::Region,
+        _: Context,
+        safe_point: impl Into<TimeStamp>,
+    ) -> Result<()> {
+        wait_op!(|cb| self.gc_worker.gc(region, safe_point.into(), cb)).unwrap()
     }
 
     pub fn delete_range(
@@ -389,7 +408,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         let p = GetConsumer::new();
         block_on(self.store.raw_batch_get_command(requests, ids, p.clone()))?;
         let mut values = vec![];
-        for value in p.take_data().into_iter() {
+        for value in p.take_values().into_iter() {
             values.push(value?);
         }
         Ok(values)
@@ -471,6 +490,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         previous_value: Option<Vec<u8>>,
         value: Vec<u8>,
         ttl: u64,
+        delete: bool,
     ) -> Result<(Option<Vec<u8>>, bool)> {
         wait_op!(|cb| self.store.raw_compare_and_swap_atomic(
             ctx,
@@ -479,7 +499,8 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             previous_value,
             value,
             ttl,
-            cb
+            cb,
+            delete
         ))
         .unwrap()
     }
@@ -508,5 +529,20 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             self.store
                 .raw_checksum(ctx, ChecksumAlgorithm::Crc64Xor, ranges),
         )
+    }
+}
+
+impl<E, F> SyncTestStorage<E, F>
+where
+    E: Engine<Local: KvEngine<DiskEngine = engine_rocks::RocksEngine>>,
+    F: KvFormat,
+{
+    pub fn start_auto_gc<S: GcSafePointProvider, R: RegionInfoProvider + Clone + 'static>(
+        &mut self,
+        cfg: AutoGcConfig<S, R>,
+    ) {
+        self.gc_worker
+            .start_auto_gc(cfg, Arc::new(AtomicU64::new(0)))
+            .unwrap();
     }
 }

@@ -3,6 +3,7 @@
 use std::{iter, thread::sleep, time::Duration};
 
 use rand::prelude::SliceRandom;
+use resource_metering::io_collection_config;
 use test_util::alloc_port;
 use tikv_util::config::ReadableDuration;
 use tokio::time::Instant;
@@ -16,6 +17,8 @@ pub fn test_enable() {
         report_receiver_interval: ReadableDuration::millis(2500),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
+        enable_network_io_collection: false,
+        enable_detailed_io_collection: false,
     });
 
     let port = alloc_port();
@@ -60,6 +63,8 @@ pub fn test_report_interval() {
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
+        enable_network_io_collection: false,
+        enable_detailed_io_collection: false,
     });
     test_suite.start_receiver_at(port);
 
@@ -100,13 +105,14 @@ pub fn test_max_resource_groups() {
         report_receiver_interval: ReadableDuration::secs(4),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(2),
+        enable_network_io_collection: false,
+        enable_detailed_io_collection: false,
     });
     test_suite.start_receiver_at(port);
 
     // Workload
     // [req-{1..3} * 6, req-{4..5} * 1]
-    let mut wl = iter::repeat(1..=3)
-        .take(6)
+    let mut wl = iter::repeat_n(1..=3, 6)
         .flatten()
         .chain(4..=5)
         .map(|n| format!("req-{}", n))
@@ -143,6 +149,8 @@ pub fn test_precision() {
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
+        enable_network_io_collection: false,
+        enable_detailed_io_collection: false,
     });
     test_suite.start_receiver_at(port);
 
@@ -178,4 +186,38 @@ pub fn test_precision() {
         let diff = r - l;
         assert!((2..=4).contains(&diff));
     }
+}
+
+#[test]
+pub fn test_enable_network_io_collection() {
+    let port = alloc_port();
+    let mut test_suite = TestSuite::new(resource_metering::Config {
+        receiver_address: format!("127.0.0.1:{}", port),
+        report_receiver_interval: ReadableDuration::secs(3),
+        max_resource_groups: 5000,
+        precision: ReadableDuration::secs(1),
+        enable_network_io_collection: false,
+        enable_detailed_io_collection: false,
+    });
+    test_suite.start_receiver_at(port);
+    // Workload
+    // [req-1]
+    test_suite.setup_workload(vec!["req-1"]);
+
+    test_suite.cfg_enable_detailed_io_collection("true");
+    test_suite.flush_receiver();
+    let _res = test_suite.block_receive_one();
+    assert!(!io_collection_config().detailed_io_collection_enabled());
+
+    test_suite.cfg_enable_network_io_collection("true");
+    test_suite.flush_receiver();
+    let _res = test_suite.block_receive_one();
+    let config = io_collection_config();
+    assert!(config.network_io_collection_enabled());
+    assert!(config.detailed_io_collection_enabled());
+
+    test_suite.cfg_enable_network_io_collection("false");
+    test_suite.flush_receiver();
+    let _res = test_suite.block_receive_one();
+    assert!(!io_collection_config().detailed_io_collection_enabled());
 }

@@ -20,8 +20,8 @@ pub struct DiskStat {
 pub trait ThreadInspector {
     type DiskID;
 
-    /// Disk read and write bytes from the backend storage layer. `None` means it's not available
-    /// for the platform.
+    /// Disk read and write bytes from the backend storage layer. `None` means
+    /// it's not available for the platform.
     fn io_stat(&self) -> Result<Option<IoStat>, String> {
         Ok(None)
     }
@@ -40,7 +40,7 @@ pub trait ThreadInspector {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
-        fs::{read_to_string, File},
+        fs::{File, read_to_string},
         os::unix::io::AsRawFd,
         path::Path,
     };
@@ -90,7 +90,7 @@ mod linux {
 
         fn disk_stat(dev: &Self::DiskID) -> Result<Option<DiskStat>, String> {
             let path = "/proc/diskstats";
-            let lines = read_to_string(&path).map_err(|e| format!("open({}): {}", path, e))?;
+            let lines = read_to_string(path).map_err(|e| format!("open({}): {}", path, e))?;
             for line in lines.split('\n').map(|x| x.trim()) {
                 let stat = procfs::DiskStat::from_line(line)
                     .map_err(|e| format!("parse disk stat: {}", e))?;
@@ -126,7 +126,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use self::linux::{self_thread_inspector, Impl as ThreadInspectorImpl};
+pub use self::linux::{Impl as ThreadInspectorImpl, self_thread_inspector};
 
 #[cfg(not(target_os = "linux"))]
 mod notlinux {
@@ -142,7 +142,7 @@ mod notlinux {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use self::notlinux::{self_thread_inspector, Impl as ThreadInspectorImpl};
+pub use self::notlinux::{Impl as ThreadInspectorImpl, self_thread_inspector};
 
 #[cfg(target_os = "linux")]
 #[cfg(test)]

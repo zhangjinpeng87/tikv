@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use criterion::{black_box, measurement::Measurement};
 use tidb_query_datatype::expr::EvalConfig;
-use tidb_query_executors::{interface::BatchExecutor, BatchSelectionExecutor};
+use tidb_query_executors::{BatchSelectionExecutor, interface::BatchExecutor};
 use tikv::storage::Statistics;
 use tipb::Expr;
 
-use crate::util::{bencher::Bencher, FixtureBuilder};
+use crate::util::{FixtureBuilder, bencher::Bencher};
 
 pub trait SelectionBencher<M>
 where
@@ -31,7 +31,8 @@ where
     }
 }
 
-/// A bencher that will use batch selection aggregation executor to bench the giving expressions.
+/// A bencher that will use batch selection aggregation executor to bench the
+/// giving expressions.
 pub struct BatchBencher;
 
 impl<M> SelectionBencher<M> for BatchBencher

@@ -2,14 +2,14 @@
 
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread, time,
     time::Duration,
 };
 
-use engine_rocks::RocksEngine;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use grpcio::{
     ClientStreamingSink, Environment, RequestStream, RpcContext, RpcStatus, RpcStatusCode, Server,
@@ -20,46 +20,30 @@ use kvproto::{
     tikvpb::BatchRaftMessage,
 };
 use raft::eraftpb::Entry;
-use raftstore::{
-    errors::DiscardReason,
-    router::{RaftStoreBlackHole, RaftStoreRouter},
-};
+use raftstore::errors::DiscardReason;
 use tikv::server::{
-    self, load_statistics::ThreadLoadPool, resolve, resolve::Callback, Config, ConnectionBuilder,
-    RaftClient, StoreAddrResolver, TestRaftStoreRouter,
+    Config, ConnectionBuilder, RaftClient, StoreAddrResolver, TestRaftStoreRouter,
+    load_statistics::ThreadLoadPool, raftkv::RaftRouterWrap, resolve,
 };
+use tikv_kv::{FakeExtension, RaftExtension};
 use tikv_util::{
-    config::VersionTrack,
-    worker::{Builder as WorkerBuilder, LazyWorker},
+    config::{ReadableDuration, VersionTrack},
+    debug,
+    worker::{Builder as WorkerBuilder, LazyWorker, Worker},
 };
 
 use super::*;
 
-#[derive(Clone)]
-pub struct StaticResolver {
-    port: u16,
-}
-
-impl StaticResolver {
-    fn new(port: u16) -> StaticResolver {
-        StaticResolver { port }
-    }
-}
-
-impl StoreAddrResolver for StaticResolver {
-    fn resolve(&self, _store_id: u64, cb: Callback) -> server::Result<()> {
-        cb(Ok(format!("localhost:{}", self.port)));
-        Ok(())
-    }
-}
-
-fn get_raft_client<R, T>(router: R, resolver: T) -> RaftClient<T, R, RocksEngine>
+fn get_raft_client<R, T>(router: R, resolver: T) -> RaftClient<T, R>
 where
-    R: RaftStoreRouter<RocksEngine> + Unpin + 'static,
+    R: RaftExtension + Unpin + 'static,
     T: StoreAddrResolver + 'static,
 {
     let env = Arc::new(Environment::new(2));
-    let cfg = Arc::new(VersionTrack::new(Config::default()));
+    let mut config = Config::default();
+    config.raft_client_max_backoff = ReadableDuration::millis(100);
+    config.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
+    let cfg = Arc::new(VersionTrack::new(config));
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     let worker = LazyWorker::new("test-raftclient");
     let loads = Arc::new(ThreadLoadPool::with_threshold(1000));
@@ -72,13 +56,24 @@ where
         worker.scheduler(),
         loads,
     );
-    RaftClient::new(builder)
+    RaftClient::new(
+        0,
+        builder,
+        Duration::from_millis(50),
+        Worker::new("test-worker"),
+    )
 }
 
-fn get_raft_client_by_port(
-    port: u16,
-) -> RaftClient<StaticResolver, RaftStoreBlackHole, RocksEngine> {
-    get_raft_client(RaftStoreBlackHole, StaticResolver::new(port))
+fn get_raft_client_by_port(port: u16) -> RaftClient<resolve::MockStoreAddrResolver, FakeExtension> {
+    get_raft_client(
+        FakeExtension,
+        resolve::MockStoreAddrResolver {
+            resolve_fn: Arc::new(move |_, cb| {
+                cb(Ok(format!("localhost:{}", port)));
+                Ok(())
+            }),
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -178,7 +173,16 @@ fn test_raft_client_reconnect() {
     let (tx, rx) = mpsc::channel();
     let (significant_msg_sender, _significant_msg_receiver) = mpsc::channel();
     let router = TestRaftStoreRouter::new(tx, significant_msg_sender);
-    let mut raft_client = get_raft_client(router, StaticResolver::new(port));
+    let wrap = RaftRouterWrap::new(router);
+    let mut raft_client = get_raft_client(
+        wrap,
+        resolve::MockStoreAddrResolver {
+            resolve_fn: Arc::new(move |_, cb| {
+                cb(Ok(format!("localhost:{}", port)));
+                Ok(())
+            }),
+        },
+    );
     (0..50).for_each(|_| raft_client.send(RaftMessage::default()).unwrap());
     raft_client.flush();
 
@@ -194,7 +198,6 @@ fn test_raft_client_reconnect() {
         raft_client.send(RaftMessage::default()).unwrap();
     }
     raft_client.flush();
-    rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
     // `send` should success after the mock server restarted.
     let service = MockKvForRaft::new(Arc::clone(&msg_count), batch_msg_count, true);
@@ -236,8 +239,8 @@ fn test_batch_size_limit() {
     assert_eq!(msg_count.load(Ordering::SeqCst), 10);
 }
 
-/// In edge case that the estimated size may be inaccurate, we need to ensure connection
-/// will not be broken in this case.
+/// In edge case that the estimated size may be inaccurate, we need to ensure
+/// connection will not be broken in this case.
 #[test]
 fn test_batch_size_edge_limit() {
     let msg_count = Arc::new(AtomicUsize::new(0));
@@ -247,13 +250,14 @@ fn test_batch_size_edge_limit() {
 
     let mut raft_client = get_raft_client_by_port(port);
 
-    // Put them in buffer so sibling messages will be likely be batched during sending.
+    // Put them in buffer so sibling messages will be likely be batched during
+    // sending.
     let mut msgs = Vec::with_capacity(5);
     for _ in 0..5 {
         let mut raft_m = RaftMessage::default();
-        // Magic number, this can make estimated size about 4940000, hence two messages will be
-        // batched together, but the total size will be way largher than 10MiB as there are many
-        // indexes and terms.
+        // Magic number, this can make estimated size about 4940000, hence two messages
+        // will be batched together, but the total size will be way larger than
+        // 10MiB as there are many indexes and terms.
         for _ in 0..38000 {
             let mut e = Entry::default();
             e.set_term(1);
@@ -275,8 +279,9 @@ fn test_batch_size_edge_limit() {
     assert_eq!(msg_count.load(Ordering::SeqCst), 5);
 }
 
-// Try to create a mock server with `service`. The server will be binded wiht a random
-// port chosen between [`min_port`, `max_port`]. Return `None` if no port is available.
+// Try to create a mock server with `service`. The server will be bounded with a
+// random port chosen between [`min_port`, `max_port`]. Return `None` if no port
+// is available.
 fn create_mock_server<T>(service: T, min_port: u16, max_port: u16) -> Option<(Server, u16)>
 where
     T: Tikv + Clone + Send + 'static,
@@ -328,15 +333,14 @@ fn test_tombstone_block_list() {
     let bg_worker = WorkerBuilder::new(thd_name!("background"))
         .thread_count(2)
         .create();
-    let resolver =
-        resolve::new_resolver::<_, _, RocksEngine>(pd_client, &bg_worker, RaftStoreBlackHole).0;
+    let resolver = resolve::new_resolver(pd_client, &bg_worker, FakeExtension).0;
 
     let msg_count = Arc::new(AtomicUsize::new(0));
     let batch_msg_count = Arc::new(AtomicUsize::new(0));
     let service = MockKvForRaft::new(Arc::clone(&msg_count), Arc::clone(&batch_msg_count), true);
     let (_mock_server, port) = create_mock_server(service, 60200, 60300).unwrap();
 
-    let mut raft_client = get_raft_client(RaftStoreBlackHole, resolver);
+    let mut raft_client = get_raft_client(FakeExtension, resolver);
 
     let mut store1 = metapb::Store::default();
     store1.set_id(1);
@@ -377,6 +381,59 @@ fn test_tombstone_block_list() {
     );
 }
 
+/// A store missing from PD may still register later and must not be added to
+/// the tombstone block list.
+#[test]
+fn test_store_not_found_is_retryable() {
+    let msg_count = Arc::new(AtomicUsize::new(0));
+    let batch_msg_count = Arc::new(AtomicUsize::new(0));
+    let service = MockKvForRaft::new(Arc::clone(&msg_count), batch_msg_count, true);
+    let (_mock_server, port) = create_mock_server(service, 60300, 60400).unwrap();
+
+    let store_registered = Arc::new(AtomicBool::new(false));
+    let not_found_count = Arc::new(AtomicUsize::new(0));
+    let resolver = resolve::MockStoreAddrResolver {
+        resolve_fn: Arc::new({
+            let store_registered = Arc::clone(&store_registered);
+            let not_found_count = Arc::clone(&not_found_count);
+            move |store_id, cb| {
+                if store_registered.load(Ordering::SeqCst) {
+                    cb(Ok(format!("127.0.0.1:{}", port)));
+                } else {
+                    not_found_count.fetch_add(1, Ordering::SeqCst);
+                    cb(Err(resolve::Error::StoreNotFound(store_id)));
+                }
+                Ok(())
+            }
+        }),
+    };
+    let mut raft_client = get_raft_client(FakeExtension, resolver);
+
+    const STORE_ID: u64 = 2;
+    let mut message = RaftMessage::default();
+    message.mut_to_peer().set_store_id(STORE_ID);
+    raft_client.send(message.clone()).unwrap();
+    raft_client.flush();
+
+    for _ in 0..50 {
+        if not_found_count.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(not_found_count.load(Ordering::SeqCst) > 0);
+    store_registered.store(true, Ordering::SeqCst);
+
+    // The connection task keeps resolving with backoff and should recover
+    // after the store registers.
+    for _ in 0..20 {
+        raft_client.send(message.clone()).unwrap();
+        raft_client.flush();
+        thread::sleep(Duration::from_millis(20));
+    }
+    check_msg_count(1000, &msg_count, 1);
+}
+
 #[test]
 fn test_store_allowlist() {
     let pd_server = test_pd::Server::new(1);
@@ -385,9 +442,8 @@ fn test_store_allowlist() {
     let bg_worker = WorkerBuilder::new(thd_name!("background"))
         .thread_count(2)
         .create();
-    let resolver =
-        resolve::new_resolver::<_, _, RocksEngine>(pd_client, &bg_worker, RaftStoreBlackHole).0;
-    let mut raft_client = get_raft_client(RaftStoreBlackHole, resolver);
+    let resolver = resolve::new_resolver(pd_client, &bg_worker, FakeExtension).0;
+    let mut raft_client = get_raft_client(FakeExtension, resolver);
 
     let msg_count1 = Arc::new(AtomicUsize::new(0));
     let batch_msg_count1 = Arc::new(AtomicUsize::new(0));
@@ -421,7 +477,7 @@ fn test_store_allowlist() {
     for _ in 0..3 {
         let mut raft_m = RaftMessage::default();
         raft_m.mut_to_peer().set_store_id(1);
-        assert!(raft_client.send(raft_m).is_err());
+        raft_client.send(raft_m).unwrap_err();
     }
     for _ in 0..5 {
         let mut raft_m = RaftMessage::default();
@@ -431,4 +487,150 @@ fn test_store_allowlist() {
     raft_client.flush();
     check_msg_count(500, &msg_count1, 10);
     check_msg_count(500, &msg_count2, 5);
+}
+
+#[tokio::test]
+async fn test_health_checker_lifecycle() {
+    fail::cfg("network_inspection_interval", "return").unwrap();
+    let msg_count = Arc::new(AtomicUsize::new(0));
+    let batch_msg_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let service = MockKvForRaft::new(Arc::clone(&msg_count), Arc::clone(&batch_msg_count), true);
+    let (mock_server, port) = create_mock_server(service, 60600, 60700).unwrap();
+
+    let mut raft_client = get_raft_client_by_port(port);
+
+    // Initially, there should be no stores with latency data
+    let initial_latencies = raft_client.get_all_max_latencies();
+    assert!(
+        initial_latencies.is_empty(),
+        "Initially no stores should have latency data"
+    );
+
+    // Step 1: Send messages to establish connections for stores 1, 2, 3
+    debug!("Establishing connections to stores 1, 2, 3");
+    for store_id in 1..=3 {
+        let mut raft_m = RaftMessage::default();
+        raft_m.mut_to_peer().set_store_id(store_id);
+        raft_m.set_region_id(store_id);
+        let _ = raft_client.send(raft_m);
+    }
+    raft_client.flush();
+
+    // Start network inspection before establishing any connections
+    raft_client.start_network_inspection();
+
+    // Wait for health checker to detect new stores and start inspection tasks
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Check that latencies are being tracked for the connected stores
+    for store_id in 1..=3 {
+        assert!(raft_client.get_max_latency(store_id).is_some())
+    }
+    // Verify that stores 4 and 5 do not have latency data yet
+    for store_id in 4..=5 {
+        assert!(raft_client.get_max_latency(store_id).is_none());
+    }
+
+    // Step 2: Add more stores (4, 5) to test dynamic store detection
+    debug!("Adding connections to stores 4, 5");
+    for store_id in 4..=5 {
+        let mut raft_m = RaftMessage::default();
+        raft_m.mut_to_peer().set_store_id(store_id);
+        raft_m.set_region_id(store_id);
+        let _ = raft_client.send(raft_m);
+    }
+    raft_client.flush();
+
+    // Wait for health checker to detect the new stores
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Verify that stores 4 and 5 might also have latency data
+    for store_id in 4..=5 {
+        assert!(raft_client.get_max_latency(store_id).is_some());
+    }
+
+    drop(mock_server);
+    fail::remove("network_inspection_interval")
+}
+
+#[tokio::test]
+async fn test_network_inspection_with_real_latency() {
+    let msg_count = Arc::new(AtomicUsize::new(0));
+    let batch_msg_count = Arc::new(AtomicUsize::new(0));
+    let service = MockKvForRaft::new(Arc::clone(&msg_count), Arc::clone(&batch_msg_count), true);
+    let (mock_server, port) = create_mock_server(service, 61100, 61200).unwrap();
+
+    let mut raft_client = get_raft_client_by_port(port);
+
+    // Send messages to establish connections for multiple stores
+    for store_id in 1..=3 {
+        let mut raft_m = RaftMessage::default();
+        raft_m.mut_to_peer().set_store_id(store_id);
+        raft_m.set_region_id(store_id);
+        let _ = raft_client.send(raft_m); // Some may fail, which is expected
+    }
+    raft_client.flush();
+
+    // Start network inspection
+    raft_client.start_network_inspection();
+
+    // Wait for inspection to potentially run several cycles
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let check_latency_not_empty = |store_id| {
+        let latency = raft_client.get_max_latency(store_id);
+        assert!(
+            latency.is_some(),
+            "latency for store {} should not be None",
+            store_id
+        );
+        assert_ne!(
+            latency.unwrap(),
+            0.0,
+            "latency for store {} should be greater than 0",
+            store_id
+        );
+    };
+    check_latency_not_empty(1);
+    check_latency_not_empty(2);
+    check_latency_not_empty(3);
+    assert_eq!(raft_client.get_max_latency(99), None);
+
+    drop(mock_server);
+}
+
+#[tokio::test]
+async fn test_network_inspection_with_connection_failures() {
+    fail::cfg("network_inspection_interval", "return").unwrap();
+    let msg_count = Arc::new(AtomicUsize::new(0));
+    let batch_msg_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let service = MockKvForRaft::new(Arc::clone(&msg_count), Arc::clone(&batch_msg_count), true);
+    let (mut mock_server, port) = create_mock_server(service, 61300, 61400).unwrap();
+
+    let mut raft_client = get_raft_client_by_port(port);
+
+    // Send messages to establish connections
+    for store_id in 1..=2 {
+        let mut raft_m = RaftMessage::default();
+        raft_m.mut_to_peer().set_store_id(store_id);
+        raft_m.set_region_id(store_id);
+        let _ = raft_client.send(raft_m);
+    }
+    raft_client.flush();
+
+    // Start network inspection
+    raft_client.start_network_inspection();
+
+    // Wait for initial inspection cycles
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Test that latency tracking API works initially
+    assert!(raft_client.get_max_latency(1).is_some());
+    assert!(raft_client.get_max_latency(2).is_some());
+
+    // Shutdown the mock server to simulate connection failure
+    mock_server.shutdown();
+    drop(mock_server);
+
+    fail::remove("network_inspection_interval")
 }

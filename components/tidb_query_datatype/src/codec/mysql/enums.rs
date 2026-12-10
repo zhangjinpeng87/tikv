@@ -9,9 +9,12 @@ use codec::prelude::*;
 use tipb::FieldType;
 
 use crate::{
-    codec::{convert::ToInt, Result},
-    expr::EvalContext,
     FieldTypeTp,
+    codec::{
+        Result,
+        convert::{ToInt, ToStringValue},
+    },
+    expr::EvalContext,
 };
 
 #[derive(Clone, Debug)]
@@ -84,7 +87,7 @@ impl PartialOrd for Enum {
     }
 }
 
-impl crate::codec::data_type::AsMySQLBool for Enum {
+impl crate::codec::data_type::AsMySqlBool for Enum {
     #[inline]
     fn as_mysql_bool(&self, _context: &mut crate::expr::EvalContext) -> crate::codec::Result<bool> {
         Ok(self.value != 0)
@@ -145,7 +148,7 @@ impl<'a> EnumRef<'a> {
     }
 }
 
-impl<'a> Display for EnumRef<'a> {
+impl Display for EnumRef<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         if *self.value == 0 {
             return Ok(());
@@ -155,27 +158,27 @@ impl<'a> Display for EnumRef<'a> {
     }
 }
 
-impl<'a> Eq for EnumRef<'a> {}
+impl Eq for EnumRef<'_> {}
 
-impl<'a> PartialEq for EnumRef<'a> {
+impl PartialEq for EnumRef<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
     }
 }
 
-impl<'a> Ord for EnumRef<'a> {
+impl Ord for EnumRef<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.value.cmp(other.value)
     }
 }
 
-impl<'a> PartialOrd for EnumRef<'a> {
+impl PartialOrd for EnumRef<'_> {
     fn partial_cmp(&self, right: &Self) -> Option<Ordering> {
         Some(self.cmp(right))
     }
 }
 
-impl<'a> ToInt for EnumRef<'a> {
+impl ToInt for EnumRef<'_> {
     fn to_int(&self, _ctx: &mut EvalContext, _tp: FieldTypeTp) -> Result<i64> {
         Ok(*self.value as i64)
     }
@@ -185,8 +188,8 @@ impl<'a> ToInt for EnumRef<'a> {
     }
 }
 
-impl<'a> ToString for EnumRef<'a> {
-    fn to_string(&self) -> String {
+impl ToStringValue for EnumRef<'_> {
+    fn to_string_value(&self) -> String {
         String::from_utf8_lossy(self.name).to_string()
     }
 }
@@ -467,7 +470,7 @@ mod tests {
             1, 0, 0, 0, 0, 0, 0, 0, 99, // 3rd
         ];
         for data in &src {
-            dest.write_enum_to_chunk_by_datum_payload_compact_bytes(*data, &field_type)
+            dest.write_enum_to_chunk_by_datum_payload_compact_bytes(data, &field_type)
                 .expect("write_enum_to_chunk_by_payload_compact_bytes");
         }
         assert_eq!(&dest, res);
@@ -490,7 +493,7 @@ mod tests {
             1, 0, 0, 0, 0, 0, 0, 0, 99, // 3rd
         ];
         for data in &src {
-            dest.write_enum_to_chunk_by_datum_payload_uint(*data, &field_type)
+            dest.write_enum_to_chunk_by_datum_payload_uint(data, &field_type)
                 .expect("write_enum_to_chunk_by_payload_uint");
         }
         assert_eq!(&dest, res);
@@ -513,7 +516,7 @@ mod tests {
             1, 0, 0, 0, 0, 0, 0, 0, 99, // 3rd
         ];
         for data in &src {
-            dest.write_enum_to_chunk_by_datum_payload_var_uint(*data, &field_type)
+            dest.write_enum_to_chunk_by_datum_payload_var_uint(data, &field_type)
                 .expect("write_enum_to_chunk_by_payload_var_uint");
         }
         assert_eq!(&dest, res);

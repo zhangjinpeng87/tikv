@@ -18,22 +18,31 @@ use grpcio::{
     RpcContext, RpcStatus, RpcStatusCode, ServerBuilder, ServerChecker, ServerCredentialsBuilder,
     ServerCredentialsFetcher,
 };
-#[cfg(feature = "tonic")]
-use tonic::transport::{channel::ClientTlsConfig, Certificate, Identity};
+use log_wrappers::RedactOption;
+use online_config::{ConfigChange, ConfigManager, OnlineConfig, Result as CfgResult};
+use tikv_util::info;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SecurityConfig {
     // SSL configs.
+    #[online_config(skip)]
     pub ca_path: String,
+    #[online_config(skip)]
     pub cert_path: String,
+    #[online_config(skip)]
     pub key_path: String,
     // Test purpose only.
     #[serde(skip)]
+    #[online_config(skip)]
     pub override_ssl_target: String,
+    #[online_config(skip)]
     pub cert_allowed_cn: HashSet<String>,
-    pub redact_info_log: Option<bool>,
+    #[online_config(skip)]
+    pub cert_allowed_san: HashSet<String>,
+    pub redact_info_log: RedactOption,
+    #[online_config(skip)]
     pub encryption: EncryptionConfig,
 }
 
@@ -41,7 +50,8 @@ pub struct SecurityConfig {
 ///
 ///  # Arguments
 ///
-///  - `tag`: only used in the error message, like "ca key", "cert key", "private key", etc.
+///  - `tag`: only used in the error message, like "ca key", "cert key",
+///    "private key", etc.
 fn check_key_file(tag: &str, path: &str) -> Result<Option<File>, Box<dyn Error>> {
     if path.is_empty() {
         return Ok(None);
@@ -69,6 +79,23 @@ fn load_key(tag: &str, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
 
 type CertResult = Result<(Vec<u8>, Vec<u8>, Vec<u8>), Box<dyn Error>>;
 
+type Pem = Box<[u8]>;
+
+pub struct Secret(pub Pem);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secret").finish()
+    }
+}
+
+#[derive(Debug)]
+pub struct ClientSuite {
+    pub ca: Pem,
+    pub client_cert: Pem,
+    pub client_key: Secret,
+}
+
 impl SecurityConfig {
     /// Validates ca, cert and private key.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
@@ -81,7 +108,6 @@ impl SecurityConfig {
         {
             return Err("ca, cert and private key should be all configured.".into());
         }
-
         Ok(())
     }
 
@@ -111,6 +137,19 @@ impl SecurityConfig {
     }
 }
 
+pub struct SecurityConfigManager;
+
+impl ConfigManager for SecurityConfigManager {
+    fn dispatch(&mut self, changes: ConfigChange) -> CfgResult<()> {
+        // update log redaction config
+        if let Some(v) = changes.get("redact_info_log") {
+            log_wrappers::set_redact_info_log(RedactOption::try_from(v.clone())?);
+        }
+        info!("update security config"; "config" => ?changes);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct SecurityManager {
     cfg: Arc<SecurityConfig>,
@@ -123,21 +162,13 @@ impl SecurityManager {
         })
     }
 
-    #[cfg(feature = "tonic")]
-    /// Make a tonic tls config via the config.
-    pub fn tonic_tls_config(&self) -> Option<ClientTlsConfig> {
-        let (ca, cert, key) = self.cfg.load_certs().unwrap_or_default();
-        if ca.is_empty() && cert.is_empty() && key.is_empty() {
-            return None;
-        }
-        let mut cfg = ClientTlsConfig::new();
-        if !ca.is_empty() {
-            cfg = cfg.ca_certificate(Certificate::from_pem(ca));
-        }
-        if !cert.is_empty() && !key.is_empty() {
-            cfg = cfg.identity(Identity::from_pem(cert, key));
-        }
-        Some(cfg)
+    pub fn client_suite(&self) -> Result<ClientSuite, Box<dyn Error>> {
+        let (ca, cert, key) = self.cfg.load_certs()?;
+        Ok(ClientSuite {
+            ca: ca.into_boxed_slice(),
+            client_cert: cert.into_boxed_slice(),
+            client_key: Secret(key.into_boxed_slice()),
+        })
     }
 
     pub fn connect(&self, mut cb: ChannelBuilder, addr: &str) -> Channel {
@@ -165,10 +196,16 @@ impl SecurityManager {
             sb.bind(addr, port)
         } else {
             if !self.cfg.cert_allowed_cn.is_empty() {
-                let cn_checker = CNChecker {
+                let cn_checker = CnChecker {
                     allowed_cn: Arc::new(self.cfg.cert_allowed_cn.clone()),
                 };
                 sb = sb.add_checker(cn_checker);
+            }
+            if !self.cfg.cert_allowed_san.is_empty() {
+                let san_checker = SANChecker {
+                    allowed_san: Arc::new(self.cfg.cert_allowed_san.clone()),
+                };
+                sb = sb.add_checker(san_checker)
             }
             let fetcher = Box::new(Fetcher {
                 cfg: self.cfg.clone(),
@@ -182,14 +219,18 @@ impl SecurityManager {
             )
         }
     }
+
+    pub fn get_config(&self) -> &SecurityConfig {
+        &self.cfg
+    }
 }
 
 #[derive(Clone)]
-struct CNChecker {
+struct CnChecker {
     allowed_cn: Arc<HashSet<String>>,
 }
 
-impl ServerChecker for CNChecker {
+impl ServerChecker for CnChecker {
     fn check(&mut self, ctx: &RpcContext<'_>) -> CheckResult {
         match check_common_name(&self.allowed_cn, ctx) {
             Ok(()) => CheckResult::Continue,
@@ -198,6 +239,30 @@ impl ServerChecker for CNChecker {
                 format!(
                     "Common name check fail, reason: {}, cert_allowed_cn: {:?}",
                     reason, self.allowed_cn
+                ),
+            )),
+        }
+    }
+
+    fn box_clone(&self) -> Box<dyn ServerChecker> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Clone)]
+struct SANChecker {
+    allowed_san: Arc<HashSet<String>>,
+}
+
+impl ServerChecker for SANChecker {
+    fn check(&mut self, ctx: &RpcContext<'_>) -> CheckResult {
+        match check_subject_alternative_name(&self.allowed_san, ctx) {
+            Ok(()) => CheckResult::Continue,
+            Err(reason) => CheckResult::Abort(RpcStatus::with_message(
+                RpcStatusCode::UNAUTHENTICATED,
+                format!(
+                    "subject alternative name check fail, reason: {}, cert_allowed_san: {:?}",
+                    reason, self.allowed_san
                 ),
             )),
         }
@@ -264,10 +329,35 @@ fn check_common_name(
     }
 }
 
-/// Check peer CN with a set of allowed CN.
-pub fn match_peer_names(allowed_cn: &HashSet<String>, name: &str) -> bool {
-    for cn in allowed_cn {
-        if cn == name {
+/// Check peer SAN with cert-allowed-san field.
+/// Similar to check_common_name, but allows for a match on any available
+/// certificate SAN (there may be multiple).
+fn check_subject_alternative_name(
+    cert_allowed_san: &HashSet<String>,
+    ctx: &RpcContext<'_>,
+) -> Result<(), String> {
+    if let Some(auth_ctx) = ctx.auth_context() {
+        let auth_property_sans = auth_ctx
+            .into_iter()
+            .filter(|x| x.name().contains("subject_alternative_name"));
+
+        for auth_property in auth_property_sans {
+            let peer_san = auth_property.value_str().unwrap();
+            if match_peer_names(cert_allowed_san, peer_san) {
+                return Ok(());
+            }
+        }
+
+        Err("No matching x509_subject_alternative_name or it doesn't exist.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Check peer name with a set of allowed CN or SANs.
+pub fn match_peer_names(allowed_names: &HashSet<String>, name: &str) -> bool {
+    for cert_name in allowed_names {
+        if name.contains(cert_name) {
             return true;
         }
     }
@@ -316,7 +406,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            fs::write(f, &[id as u8]).unwrap();
+            fs::write(f, [id as u8]).unwrap();
         }
 
         let mut c = cfg.clone();

@@ -2,9 +2,11 @@
 name = "fuzzer-honggfuzz"
 version = "0.0.1"
 publish = false
+license = "Apache-2.0"
+edition = "2024"
 
 [dependencies]
-fuzz-targets = { path = "../targets", default-features = false }
+fuzz-targets = { path = "../targets" }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 honggfuzz = "0.5.47"

@@ -10,25 +10,26 @@ use kvproto::kvrpcpb::Context;
 use tikv_util::future::paired_future_callback;
 
 use crate::storage::{
-    self,
+    self, Engine, Storage,
     errors::extract_kv_pairs,
     kv::{Error as KvError, ErrorInner as KvErrorInner},
     lock_manager::LockManager,
-    Engine, Storage,
 };
 
 /// Implementation of the [`RawStorage`] trait.
 ///
-/// It wraps TiKV's [`Storage`] into an API that is exposed to coprocessor plugins.
-/// The `RawStorageImpl` should be constructed for every invocation of a [`CoprocessorPlugin`] as
-/// it wraps a [`Context`] that is unique for every request.
+/// It wraps TiKV's [`Storage`] into an API that is exposed to coprocessor
+/// plugins. The `RawStorageImpl` should be constructed for every invocation of
+/// a [`CoprocessorPlugin`] as it wraps a [`Context`] that is unique for every
+/// request.
 pub struct RawStorageImpl<'a, E: Engine, L: LockManager, F: KvFormat> {
     context: Context,
     storage: &'a Storage<E, L, F>,
 }
 
 impl<'a, E: Engine, L: LockManager, F: KvFormat> RawStorageImpl<'a, E, L, F> {
-    /// Constructs a new `RawStorageImpl` that wraps a given [`Context`] and [`Storage`].
+    /// Constructs a new `RawStorageImpl` that wraps a given [`Context`] and
+    /// [`Storage`].
     pub fn new(context: Context, storage: &'a Storage<E, L, F>) -> Self {
         RawStorageImpl { context, storage }
     }
@@ -58,7 +59,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> RawStorage for RawStorageImpl<'_, E
         Ok(kv_pairs)
     }
 
-    async fn scan(&self, key_range: Range<Key>) -> PluginResult<Vec<Value>> {
+    async fn scan(&self, key_range: Range<Key>) -> PluginResult<Vec<KvPair>> {
         let ctx = self.context.clone();
         let key_only = false;
         let reverse = false;
@@ -76,7 +77,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> RawStorage for RawStorageImpl<'_, E
         let v = res.await.map_err(PluginErrorShim::from)?;
         let values = extract_kv_pairs(Ok(v))
             .into_iter()
-            .map(|kv| kv.value)
+            .map(|kv| (kv.key, kv.value))
             .collect();
         Ok(values)
     }
@@ -190,7 +191,8 @@ impl From<storage::errors::Error> for PluginErrorShim {
             storage::errors::ErrorInner::Kv(KvError(box KvErrorInner::Timeout(duration))) => {
                 PluginError::Timeout(duration)
             }
-            // Other errors are passed as-is inside their `Result` so we get a `&Result` when using `Any::downcast_ref`.
+            // Other errors are passed as-is inside their `Result` so we get a `&Result` when using
+            // `Any::downcast_ref`.
             _ => PluginError::Other(
                 format!("{}", &error),
                 Box::new(storage::Result::<()>::Err(error)),
@@ -212,11 +214,11 @@ mod test {
     use kvproto::kvrpcpb::{ApiVersion, Context};
 
     use super::*;
-    use crate::storage::{lock_manager::DummyLockManager, TestStorageBuilder};
+    use crate::storage::{TestStorageBuilder, lock_manager::MockLockManager};
 
     #[tokio::test]
     async fn test_storage_api() {
-        let storage = TestStorageBuilder::<_, _, ApiV2>::new(DummyLockManager)
+        let storage = TestStorageBuilder::<_, _, ApiV2>::new(MockLockManager::new())
             .build()
             .unwrap();
         let ctx = Context {
@@ -252,7 +254,7 @@ mod test {
 
     #[tokio::test]
     async fn test_storage_api_batch() {
-        let storage = TestStorageBuilder::<_, _, ApiV2>::new(DummyLockManager)
+        let storage = TestStorageBuilder::<_, _, ApiV2>::new(MockLockManager::new())
             .build()
             .unwrap();
         let ctx = Context {
@@ -314,6 +316,13 @@ mod test {
         // Full scan
         let r = raw_storage.scan(full_scan.clone()).await.unwrap();
         assert_eq!(r.len(), 3);
+        assert_eq!(
+            r,
+            keys.clone()
+                .into_iter()
+                .zip(values.clone())
+                .collect::<Vec<(Vec<u8>, Vec<u8>)>>()
+        );
 
         // Batch delete (one non-existent)
         raw_storage
@@ -328,6 +337,14 @@ mod test {
             .unwrap();
         let r = raw_storage.scan(full_scan.clone()).await.unwrap();
         assert_eq!(r.len(), 1);
+        assert_eq!(
+            r,
+            keys.clone()
+                .into_iter()
+                .skip(2)
+                .zip(values.clone().skip(2))
+                .collect::<Vec<(Vec<u8>, Vec<u8>)>>()
+        );
 
         // Batch put (one overwrite)
         raw_storage
@@ -336,6 +353,13 @@ mod test {
             .unwrap();
         let r = raw_storage.scan(full_scan.clone()).await.unwrap();
         assert_eq!(r.len(), 3);
+        assert_eq!(
+            r,
+            keys.clone()
+                .into_iter()
+                .zip(values.clone())
+                .collect::<Vec<(Vec<u8>, Vec<u8>)>>()
+        );
 
         // Delete range (all)
         raw_storage.delete_range(full_scan.clone()).await.unwrap();

@@ -11,6 +11,7 @@ impl Collator for CollatorBinary {
     type Weight = u8;
 
     const IS_CASE_INSENSITIVE: bool = false;
+    const LIKE_PATTERN_MODE: LikePatternMode = LikePatternMode::Bytes;
 
     #[inline]
     fn char_weight(ch: u8) -> Self::Weight {
@@ -24,7 +25,7 @@ impl Collator for CollatorBinary {
     }
 
     #[inline]
-    fn sort_compare(a: &[u8], b: &[u8]) -> Result<Ordering> {
+    fn sort_compare(a: &[u8], b: &[u8], _force_no_pad: bool) -> Result<Ordering> {
         Ok(a.cmp(b))
     }
 

@@ -4,6 +4,7 @@ pub mod tablet_flow_controller;
 
 use std::time::Duration;
 
+use online_config::ConfigChange;
 pub use singleton_flow_controller::EngineFlowController;
 pub use tablet_flow_controller::TabletFlowController;
 
@@ -13,7 +14,7 @@ pub enum FlowController {
 }
 
 macro_rules! flow_controller_fn {
-    ($fn_name: ident, $region_id: ident, $type: ident) => {
+    ($fn_name:ident, $region_id:ident, $type:ident) => {
         pub fn $fn_name(&self, $region_id: u64) -> $type {
             match self {
                 FlowController::Singleton(ref controller) => controller.$fn_name($region_id),
@@ -21,7 +22,7 @@ macro_rules! flow_controller_fn {
             }
         }
     };
-    ($fn_name: ident, $region_id: ident, $bytes: ident, $type: ident) => {
+    ($fn_name:ident, $region_id:ident, $bytes:ident, $type:ident) => {
         pub fn $fn_name(&self, $region_id: u64, $bytes: usize) -> $type {
             match self {
                 FlowController::Singleton(ref controller) => {
@@ -48,6 +49,14 @@ impl FlowController {
             FlowController::Tablet(ref controller) => controller.unconsume(region_id, bytes),
         }
     }
+
+    pub fn update_config(&self, change: ConfigChange) -> online_config::Result<()> {
+        match self {
+            FlowController::Singleton(ref controller) => controller.update_config(change),
+            FlowController::Tablet(ref controller) => controller.update_config(change),
+        }
+    }
+
     pub fn enable(&self, enable: bool) {
         match self {
             FlowController::Singleton(ref controller) => controller.enable(enable),

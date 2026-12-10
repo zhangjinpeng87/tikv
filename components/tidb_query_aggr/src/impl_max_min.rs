@@ -5,9 +5,10 @@ use std::{cmp::Ordering, convert::TryFrom};
 use tidb_query_codegen::AggrFunction;
 use tidb_query_common::Result;
 use tidb_query_datatype::{
+    Collation, EvalType, FieldTypeAccessor, FieldTypeFlag,
     codec::{collation::Collator, data_type::*},
     expr::EvalContext,
-    match_template_collator, Collation, EvalType, FieldTypeAccessor, FieldTypeFlag,
+    match_template_collator,
 };
 use tidb_query_expr::RpnExpression;
 use tipb::{Expr, ExprType, FieldType};
@@ -92,6 +93,7 @@ impl<E: Extremum> super::AggrDefinitionParser for AggrFnDefinitionParserExtremum
                 Decimal => &'static Decimal,
                 DateTime => &'static DateTime,
                 Json => JsonRef<'static>,
+                VectorFloat32 => VectorFloat32Ref<'static>,
             ],
             match eval_type {
                 EvalType::T => Ok(Box::new(AggFnExtremum::<T, E>::new())),
@@ -183,7 +185,12 @@ where
             return Ok(());
         }
 
-        if C::sort_compare(self.extremum.as_ref().unwrap(), value.as_ref().unwrap())? == E::ORD {
+        if C::sort_compare(
+            self.extremum.as_ref().unwrap(),
+            value.as_ref().unwrap(),
+            false,
+        )? == E::ORD
+        {
             self.extremum = value.map(|x| x.into_owned_value());
         }
         Ok(())
@@ -242,9 +249,9 @@ where
 
     /// # Notes
     ///
-    /// For MAX(), MySQL currently compares ENUM and SET columns by their string value rather
-    /// than by the string's relative position in the set. This differs from how ORDER BY
-    /// compares them.
+    /// For MAX(), MySQL currently compares ENUM and SET columns by their string
+    /// value rather than by the string's relative position in the set. This
+    /// differs from how ORDER BY compares them.
     ///
     /// ref: https://dev.mysql.com/doc/refman/5.7/en/aggregate-functions.html#function_max
     #[inline]
@@ -253,10 +260,12 @@ where
         _ctx: &mut EvalContext,
         value: Option<EnumRef<'_>>,
     ) -> Result<()> {
-        let extreme_ref = self
-            .extremum
-            .as_ref()
-            .map(|x| EnumRef::from_owned_value(unsafe { std::mem::transmute(x) }));
+        let extreme_ref = self.extremum.as_ref().map(|x| {
+            EnumRef::from_owned_value(unsafe {
+                #[allow(clippy::missing_transmute_annotations)]
+                std::mem::transmute(x)
+            })
+        });
 
         if value.is_some()
             && (self.extremum.is_none()
@@ -331,17 +340,19 @@ where
 
     /// # Notes
     ///
-    /// For MAX(), MySQL currently compares ENUM and SET columns by their string value rather
-    /// than by the string's relative position in the set. This differs from how ORDER BY
-    /// compares them.
+    /// For MAX(), MySQL currently compares ENUM and SET columns by their string
+    /// value rather than by the string's relative position in the set. This
+    /// differs from how ORDER BY compares them.
     ///
     /// ref: https://dev.mysql.com/doc/refman/5.7/en/aggregate-functions.html#function_max
     #[inline]
     fn update_concrete(&mut self, _ctx: &mut EvalContext, value: Option<SetRef<'_>>) -> Result<()> {
-        let extreme_ref = self
-            .extremum
-            .as_ref()
-            .map(|x| SetRef::from_owned_value(unsafe { std::mem::transmute(x) }));
+        let extreme_ref = self.extremum.as_ref().map(|x| {
+            SetRef::from_owned_value(unsafe {
+                #[allow(clippy::missing_transmute_annotations)]
+                std::mem::transmute(x)
+            })
+        });
 
         if value.is_some()
             && (self.extremum.is_none()
@@ -428,10 +439,12 @@ where
     where
         TT: EvaluableRef<'a, EvaluableType = T::EvaluableType> + Ord,
     {
-        let extreme_ref = self
-            .extremum_value
-            .as_ref()
-            .map(|x| TT::from_owned_value(unsafe { std::mem::transmute(x) }));
+        let extreme_ref = self.extremum_value.as_ref().map(|x| {
+            TT::from_owned_value(unsafe {
+                #[allow(clippy::missing_transmute_annotations)]
+                std::mem::transmute(x)
+            })
+        });
         if value.is_some() && (self.extremum_value.is_none() || extreme_ref.cmp(&value) == E::ORD) {
             self.extremum_value = value.map(|x| x.into_owned_value());
         }
@@ -514,10 +527,10 @@ where
                     self.extremum = value.copied()
                 }
             } else {
-                let v1 = self.extremum.map(|x| x as i64);
-                let v2 = value.map(|x| *x as i64);
+                let v1: Option<i64> = self.extremum;
+                let v2: Option<i64> = value.copied();
                 if v1.cmp(&v2) == E::ORD {
-                    self.extremum = value.copied()
+                    self.extremum = v2;
                 }
             }
         }
@@ -547,14 +560,14 @@ mod tests {
     use std::sync::Arc;
 
     use tidb_query_datatype::{
-        codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
         EvalType, FieldTypeAccessor, FieldTypeTp,
+        codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
     };
     use tikv_util::buffer_vec::BufferVec;
     use tipb_helper::ExprDefBuilder;
 
     use super::*;
-    use crate::{parser::AggrDefinitionParser, AggrFunction};
+    use crate::{AggrFunction, parser::AggrDefinitionParser};
 
     #[test]
     fn test_max() {
@@ -937,7 +950,7 @@ mod tests {
             min_state.push_result(&mut ctx, &mut aggr_result).unwrap();
         }
 
-        assert_eq!(aggr_result[0].to_int_vec(), &(*expected_res));
+        assert_eq!(aggr_result[0].to_int_vec(), expected_res);
     }
 
     #[test]

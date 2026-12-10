@@ -1,10 +1,11 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bstr::{ByteSlice, B};
+use bstr::{B, ByteSlice};
 
 use super::*;
 
-/// Collator for latin1_bin collation with padding behavior (trims right spaces).
+/// Collator for latin1_bin collation with padding behavior (trims right
+/// spaces).
 #[derive(Debug)]
 pub struct CollatorLatin1Bin;
 
@@ -13,6 +14,7 @@ impl Collator for CollatorLatin1Bin {
     type Weight = u8;
 
     const IS_CASE_INSENSITIVE: bool = false;
+    const LIKE_PATTERN_MODE: LikePatternMode = LikePatternMode::BinaryRunes;
 
     #[inline]
     fn char_weight(ch: u8) -> Self::Weight {
@@ -27,10 +29,14 @@ impl Collator for CollatorLatin1Bin {
     }
 
     #[inline]
-    fn sort_compare(a: &[u8], b: &[u8]) -> Result<Ordering> {
-        Ok(B(a)
-            .trim_end_with(|c| c == PADDING_SPACE)
-            .cmp(B(b).trim_end_with(|c| c == PADDING_SPACE)))
+    fn sort_compare(mut a: &[u8], mut b: &[u8], force_no_pad: bool) -> Result<Ordering> {
+        if !force_no_pad {
+            a = a.trim_end_with(|c| c == PADDING_SPACE);
+        }
+        if !force_no_pad {
+            b = b.trim_end_with(|c| c == PADDING_SPACE);
+        }
+        Ok(a.cmp(b))
     }
 
     #[inline]
