@@ -106,6 +106,7 @@ service = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 tempfile = "3.0"
+tessera_query = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }

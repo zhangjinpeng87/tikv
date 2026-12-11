@@ -4407,7 +4407,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=f8ad079c8e9812ed5900b0c12b5f1d97171464c4#f8ad079c8e9812ed5900b0c12b5f1d97171464c4"
+source = "git+https://github.com/zhangjinpeng87/kvproto.git?rev=637707da657245293af4873a7df9583dbf09d2c1#637707da657245293af4873a7df9583dbf09d2c1"
 dependencies = [
  "bytes",
  "futures 0.3.32",
@@ -7853,6 +7853,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
 
 [[package]]
+name = "tessera_query"
+version = "0.1.0"
+dependencies = [
+ "kvproto",
+ "protobuf 2.8.0",
+ "thiserror 1.0.40",
+]
+
+[[package]]
 name = "test_backup"
 version = "0.0.1"
 dependencies = [
@@ -8152,6 +8161,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
+ "tessera_query",
  "test_backup",
  "test_coprocessor",
  "test_pd",
@@ -8507,6 +8517,7 @@ dependencies = [
  "sync_wrapper 0.1.1",
  "sysinfo",
  "tempfile",
+ "tessera_query",
  "test_util",
  "thiserror 1.0.40",
  "tidb_query_common",

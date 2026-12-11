@@ -34,6 +34,7 @@ mod interceptors;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 mod statistics;
+mod tessera;
 mod tracker;
 
 use std::{any::Any, ops::Deref, sync::Arc};
@@ -58,6 +59,8 @@ use crate::storage::{Statistics, mvcc::TimeStamp};
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
 pub const REQ_TYPE_CHECKSUM: i64 = 105;
+/// A TesseraSQL request (`kvproto::tessera_coprocessor::DagRequest`).
+pub const REQ_TYPE_TESSERA_DAG: i64 = 201;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 

@@ -170,6 +170,7 @@ sync_wrapper = "0.1.1"
 sysinfo = "0.26"
 tempfile = "3.0"
 thiserror = "1.0"
+tessera_query = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }
@@ -354,6 +355,7 @@ test_storage = { path = "components/test_storage", default-features = false }
 test_util = { path = "components/test_util" }
 tidb_query_aggr = { path = "components/tidb_query_aggr" }
 tidb_query_codegen = { path = "components/tidb_query_codegen" }
+tessera_query = { path = "components/tessera_query" }
 tidb_query_common = { path = "components/tidb_query_common" }
 tidb_query_datatype = { path = "components/tidb_query_datatype" }
 tidb_query_executors = { path = "components/tidb_query_executors" }
@@ -383,7 +385,7 @@ grpcio-health = { version = "0.10.4", default-features = false, features = [
   "protobuf-codec",
 ] }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "f8ad079c8e9812ed5900b0c12b5f1d97171464c4" }
+kvproto = { git = "https://github.com/zhangjinpeng87/kvproto.git", rev = "637707da657245293af4873a7df9583dbf09d2c1" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 tokio-executor = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }

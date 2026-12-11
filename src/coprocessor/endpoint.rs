@@ -460,6 +460,52 @@ impl<E: Engine> Endpoint<E> {
                     .map(|h| h.into_boxed())
                 });
             }
+            REQ_TYPE_TESSERA_DAG => {
+                let mut dag = kvproto::tessera_coprocessor::DagRequest::default();
+                box_try!(dag.merge_from(&mut input));
+                req_tag = ReqTag::tessera;
+                req_ctx = ReqContext::new(
+                    context,
+                    ranges,
+                    self.max_handle_duration,
+                    peer,
+                    Some(false),
+                    start_ts.into(),
+                    cache_match_version,
+                    self.perf_level,
+                    false,
+                );
+                with_tls_tracker(|tracker| {
+                    tracker.req_info.request_type = RequestType::CoprocessorDag;
+                    tracker.req_info.start_ts = start_ts;
+                });
+
+                self.check_memory_locks(&req_ctx)?;
+
+                let paging_size = match req.get_paging_size() {
+                    0 => None,
+                    i => Some(i),
+                };
+                handler_builder = Box::new(move |snap, req_ctx| {
+                    let store = SnapshotStore::new(
+                        snap,
+                        start_ts.into(),
+                        req_ctx.context.get_isolation_level(),
+                        !req_ctx.context.get_not_fill_cache(),
+                        req_ctx.bypass_locks.clone(),
+                        req_ctx.access_locks.clone(),
+                        false,
+                    );
+                    tessera::TesseraDagHandler::<_, F>::new(
+                        dag,
+                        req_ctx.ranges.clone(),
+                        store,
+                        paging_size,
+                        req_ctx.deadline,
+                    )
+                    .map(|h| h.into_boxed())
+                });
+            }
             tp => return Err(box_err!("unsupported tp {}", tp)),
         };
 

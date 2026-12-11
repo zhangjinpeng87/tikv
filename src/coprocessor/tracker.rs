@@ -468,6 +468,7 @@ impl<E: Engine> Tracker<E> {
             static ANALYZE_FULL_SAMPLING: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
             static CHECKSUM_TABLE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
             static CHECKSUM_INDEX: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+            static TESSERA: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
             static TEST: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
         }
         let tls_cell = match self.req_tag {
@@ -480,6 +481,7 @@ impl<E: Engine> Tracker<E> {
             ReqTag::analyze_full_sampling => &ANALYZE_FULL_SAMPLING,
             ReqTag::checksum_table => &CHECKSUM_TABLE,
             ReqTag::checksum_index => &CHECKSUM_INDEX,
+            ReqTag::tessera => &TESSERA,
             ReqTag::test => &TEST,
         };
         tls_cell.with(|c| {
